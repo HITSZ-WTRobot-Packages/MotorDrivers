@@ -1,0 +1,4 @@
+name = "GPMD"
+pkgname = "MotorDrivers::GPMD"
+version = "0.1.0"
+dependencies = ["MotorDrivers::Core", "bsp::CANDriver2", "services::Watchdog"]

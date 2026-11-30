@@ -46,6 +46,15 @@ public:
     void setInternalVelocity(float rpm, float maxi) override;
     void setInternalPosition(float pos_deg, float maxv) override;
 
+    [[nodiscard]] InternalVelocitySupportLevel internalVelocitySupportLevel() const override
+    {
+        return InternalVelocitySupportLevel::RefOnly;
+    }
+
+    [[nodiscard]] InternalPositionSupportLevel internalPositionSupportLevel() const override
+    {
+        return InternalPositionSupportLevel::RefOnly;
+    }
 
     static bsp::can::Status CAN_FilterInit(
         bsp::can::Can& can, std::uint32_t filter_index, std::uint16_t id);
