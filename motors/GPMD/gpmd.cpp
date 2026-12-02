@@ -1,3 +1,15 @@
+/**
+ * @file    gpmd.cpp
+ * @author  Fang_Shuohan
+ * @date    2026-12-2
+ * @brief   自研电调驱动实现
+ *
+ * 对gpmd.hpp的实现
+ * 具体到实现来说，我们与自研电调的交互只需要知道请求帧数据和反馈帧数据段协议即可
+ * 请求帧数据段格式：8字节数据帧，byte 0：控制模式；byte 1-4：大端float，目标值，停止模式下忽略；byte 5-7:保留，目前版本忽略
+ * 反馈帧数据段格式：16字节数据帧，byte 0：当前控制模式；byte 1-4：大端float，机械速度，rpm；byte 5-8：大端float，累计机械位置，deg；byte 9-12：大端float，q轴电流，A；剩余字节保留，不反馈信息，目前全为0
+ */
+
 #include "gpmd.hpp"
 
 #include <bit>
@@ -64,7 +76,7 @@ void GPMD::decode(const bsp::can::FrameView& frame) noexcept
     velocity_rpm_ = read_float(1);
     angle_deg_ = read_float(5);
     current_a_ = read_float(9);
-
+    ++feedback_count_;
 }
 
 void GPMD::setCurrent(float current_a)
