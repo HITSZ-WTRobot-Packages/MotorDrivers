@@ -12,6 +12,7 @@
  * 4.目前自研电调只能使用FDCAN（仲裁段1M，数据段5M）进行控制
  * 5.与其他电调不同，自研电调不需要在构建的时候指定控制模式。电调自身会在收到不同的请求帧时根据帧内容自行切换控制模式。
  * 这也意味着你可以同时构建速度控制器和位置控制器，并同时持有该电调对象。
+ * 6.当然，如果你觉得每次改PID参数都要到上位机中去修改很麻烦的话，也可以直接在构建控制器的时候使用ExternalPID模式，这样控制器会自己进行PID计算并通过电调的电流模式控制电机
  */
 
 #pragma once
@@ -53,6 +54,12 @@ public:
     float getVelocity() const override;         // 机械速度，rpm
     float getCurrent() const;                   // q 轴电流，A
     bool isConnected() const override;
+
+    bool supportsCurrent() const override
+    {
+        return true;
+    }
+
     void resetAngle() override;
 
     void decode(const bsp::can::FrameView& frame) noexcept;
