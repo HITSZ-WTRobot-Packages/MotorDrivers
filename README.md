@@ -17,6 +17,7 @@
 | `MotorDrivers::DJI` | [motors/DJI](motors/DJI/README.md) | M3508_C620、M2006_C610；聚合电流发送 |
 | `MotorDrivers::DM` | [motors/DM](motors/DM/README.md) | J4310_2EC、J10010L_2EC、S3519、S2325_1EC、J4340_2EC、J8009P_2EC |
 | `MotorDrivers::MIMotor` | [motors/MI](motors/MI/README.md) | CyberGear MIT 运控、零位和参数访问 |
+| `MotorDrivers::RobStride` | [motors/RobStride](motors/RobStride/README.md) | 灵足 RS03、RS05、RS06；MIT、位置（CSP）、速度、电流模式 |
 | `MotorDrivers::VESC` | [motors/VESC](motors/VESC/README.md) | 电流、内部速度与状态反馈 |
 
 [controllers 综述](controllers/README.md) 说明控制路径的选择；具体符号与实现说明以包内源码的 Doxygen 为准，不在根目录维护另一套 API 手册。
@@ -32,13 +33,13 @@
 
 ## CAN 接入方式
 
-四个电机包都依赖 `bsp::CANDriver2`。`Config::can` 借用 `bsp::can::Can&`，不接收 HAL 句柄。每个电机在构造时通过 `Can::register_callback` 注册成员回调，在 ISR 中按协议与 ID 解码；宿主不另建电机反馈映射表或手工 HAL FIFO 分发入口。
+上表中的电机包都依赖 `bsp::CANDriver2`。`Config::can` 借用 `bsp::can::Can&`，不接收 HAL 句柄。每个电机在构造时通过 `Can::register_callback` 注册成员回调，在 ISR 中按协议与 ID 解码；宿主不另建电机反馈映射表或手工 HAL FIFO 分发入口。
 
 ### 宿主配置与资源归属
 
 宿主通过 CubeMX 完成 HAL1 外设静态配置，包括时序、IRQ、FDCAN 接收资源与过滤器容量；根据电调协议选择 Classic CAN 或 FD+BRS。这里不提供固定外设实例、引脚、板卡配置或绕开 CubeMX 的 HAL 初始化示例。
 
-宿主拥有 HAL 句柄、`Can`、过滤器索引和全局接收策略。同一外设不能同时绑定另一个 `Can` 或旧 CAN 驱动。FDCAN 的标准 / 扩展过滤器 element 下标与 bxCAN 的 filter bank 不能直接互换；bxCAN 双外设共享的 bank 分界也必须由宿主按 CANDriver2 契约统筹。MI 与 VESC 都接收扩展帧，可共享放行扩展帧的过滤器；具体条件见包 README。
+宿主拥有 HAL 句柄、`Can`、过滤器索引和全局接收策略。同一外设不能同时绑定另一个 `Can` 或旧 CAN 驱动。FDCAN 的标准 / 扩展过滤器 element 下标与 bxCAN 的 filter bank 不能直接互换；bxCAN 双外设共享的 bank 分界也必须由宿主按 CANDriver2 契约统筹。MI、RobStride 与 VESC 都接收扩展帧，可共享放行扩展帧的过滤器；具体条件见包 README。
 
 **现有行为边界：** 各包的 `CAN_FilterInit` 会通过 `Can::configure_filter` 实际配置硬件过滤器，并非只做校验；`Can::start()` 是显式运行期启动操作。当前过滤器配置行为与“CubeMX 配置、库内只校验静态配置”的维护规则仍有差异，不能宣称现有实现已完整满足该规则，也不应据此绕开 CubeMX 手动重复初始化外设。若宿主的 CubeMX 配置无法被现有库校验，或需要调整上述边界，须先通过 Ask 确认。
 
