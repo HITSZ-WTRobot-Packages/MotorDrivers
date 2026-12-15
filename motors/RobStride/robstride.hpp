@@ -8,7 +8,9 @@
 #include "motor_if.hpp"
 #include "watchdog.hpp"
 
+#include <atomic>
 #include <cstdint>
+#include <optional>
 
 namespace motors {
 
@@ -28,8 +30,11 @@ namespace motors {
      * 只用于电机之外再接的减速机构。
      *
      * 与 DM 不同，灵足协议不需要心跳：`CAN_TIMEOUT` 默认关闭，本驱动也不在取得控制权时
-     * 隐式使能。使能、失能、清故障和写运行模式都由宿主显式调用；需要空闲时也保持在线，
-     * 应由宿主开启电机主动上报（通信类型 24）。
+     * 隐式使能。使能、失能、清故障和写运行模式都由宿主显式调用；空闲时在线检测靠宿主
+     * 周期发请求（如 `readParam()`）换取应答，或在支持的固件上开启主动上报（通信类型 24，
+     * 本地 RS03 手册没有该类型，新版 RS03 需固件 0.3.1.41 以上），驱动不发送类型 24。
+     *
+     * 接收的电机应答有三种：类型 2 反馈、类型 17 参数读取应答、类型 21 故障反馈。
      *
      * 反馈通过 `bsp::can::Can` 的成员回调接收：构造时即向 `cfg.can` 注册 `on_can`，因此
      * 本对象必须在 `Can::start()` 之前构造，并存活到该总线不再使用（can_driver2 没有注销
@@ -68,7 +73,9 @@ namespace motors {
             Motor = 2, ///< 运行
         };
         /**
-         * @brief 反馈故障位（反馈帧 ID bit16~21，置 1 表示存在该故障）
+         * @brief 类型 2 反馈帧携带的故障摘要位（ID bit16~21，置 1 表示存在该故障）
+         *
+         * 完整故障码见类型 21 故障反馈帧，即 `faultCode()` 与 FaultCode。
          */
         enum Fault : uint8_t {
             UnderVoltage = 1U << 0,  ///< 欠压
@@ -77,6 +84,53 @@ namespace motors {
             MagEncoder = 1U << 3,    ///< 磁编码故障
             StallOverload = 1U << 4, ///< RS05/RS06 堵转过载；RS03 旧协议为 HALL 编码故障
             Uncalibrated = 1U << 5,  ///< 未标定
+        };
+        /**
+         * @brief 类型 21 故障反馈帧的故障码位（Byte0~3，非 0 表示有故障）
+         *
+         * bit0~7 与 bit16 在各版本手册中一致。bit8~15 随固件版本不同：本地 RS03 手册为
+         * 整段过载故障（LegacyOverload），RS05/RS06 与新版 RS03 手册为 bit14 / bit9 / bit8
+         * 三项；驱动不判断固件版本，宿主按电机实际版本选用。
+         */
+        struct FaultCode {
+            enum : uint32_t {
+                MotorOverTemp = 1U << 0,       ///< 电机过温（阈值随版本：80 / 135 / 145 ℃）
+                DriverChip = 1U << 1,          ///< 驱动芯片故障
+                UnderVoltage = 1U << 2,        ///< 欠压
+                OverVoltage = 1U << 3,         ///< 过压
+                PhaseBOverCurrent = 1U << 4,   ///< B 相电流采样过流
+                PhaseCOverCurrent = 1U << 5,   ///< C 相电流采样过流
+                EncoderUncalibrated = 1U << 7, ///< 编码器未标定
+                PhaseAOverCurrent = 1U << 16,  ///< A 相电流采样过流
+
+                LegacyOverload = 0xFF00U, ///< 本地 RS03 手册：bit15~8 过载故障
+
+                HardwareId = 1U << 8,     ///< RS05/RS06、新版 RS03：硬件识别故障
+                PositionInit = 1U << 9,   ///< RS05/RS06、新版 RS03：位置初始化故障
+                StallOverload = 1U << 14, ///< RS05/RS06、新版 RS03：堵转过载算法保护
+            };
+        };
+        /**
+         * @brief 类型 21 故障反馈帧的告警码位（Byte4~7）
+         */
+        struct WarningCode {
+            enum : uint32_t {
+                MotorOverTemp = 1U << 0, ///< 电机过温预警（阈值随版本：75 / 135 ℃）
+            };
+        };
+        /**
+         * @brief 类型 17 参数读取应答
+         */
+        struct ParamReply {
+            uint16_t index; ///< 参数 index
+            bool ok;        ///< 应答 ID bit23~16 为 00 时读取成功，01 时失败
+            uint32_t raw;   ///< Byte4~7 小端组成的原始值；1 字节参数在最低字节
+            uint16_t seq;   ///< 应答序号，每收到一帧加 1，用于判断是否为新应答
+
+            /// 按 float 参数解释
+            [[nodiscard]] float asFloat() const;
+            /// 按 1 字节参数解释
+            [[nodiscard]] uint8_t asU8() const { return static_cast<uint8_t>(raw); }
         };
 
         /**
@@ -223,9 +277,10 @@ namespace motors {
         /**
          * @brief 初始化灵足反馈的 CAN 滤波器
          *
-         * 配置扩展 ID 掩码 `id1 = (0x02 << 24) | master_id`、`id2 = (0x1F << 24) | 0xFF`，放行
-         * 该主机 ID 下所有电机的类型 2 反馈至 FIFO0。反馈 ID bit23~16 携带逐帧变化的故障与
-         * 状态位、bit15~8 为电机 ID，均不参与掩码；回调再匹配自身电机 ID。
+         * 配置扩展 ID 掩码 `id1 = master_id`、`id2 = 0xFF`，把目标地址（bit7~0）为该主机 ID
+         * 的扩展帧送入 FIFO0，即电机发给主机的类型 2 反馈、类型 17 参数应答与类型 21 故障
+         * 反馈。三种类型的编号无法用一个掩码单独选出，因此通信类型、电机 ID 与逐帧变化的
+         * 状态位都不参与掩码，由回调再严格匹配。
          *
          * @param can 目标总线（须在 `Can::start()` 之前调用）
          * @param filter_index 过滤器资源编号。bxCAN 为 filter bank 编号，FDCAN 为扩展过滤器
@@ -260,6 +315,17 @@ namespace motors {
          * @return 帧受理结果；受理不等于总线发送成功
          */
         [[nodiscard]] bsp::can::SendResult writeMode() const;
+        /**
+         * @brief 发送参数读取请求（通信类型 17），不等待应答
+         *
+         * 应答在 CAN ISR 中保存，宿主随后用 `paramReply()` 读取，并按 index 与 seq 判断是否为
+         * 本次请求的新应答。手册 4.1.12 列出的 0x70xx 参数可读；0x30xx 观测参数（如 faultSta
+         * 0x3022）能否用类型 17 读取，手册未明确，需实测。
+         *
+         * @param index 参数 index
+         * @return 帧受理结果；受理不等于总线发送成功，也不代表会收到应答
+         */
+        [[nodiscard]] bsp::can::SendResult readParam(uint16_t index) const;
 
         /**
          * @brief 最近一次反馈的驱动器模式状态
@@ -273,6 +339,29 @@ namespace motors {
         [[nodiscard]] uint8_t faultBits() const {
             return feedback_.fault_bits;
         }
+        /**
+         * @brief 最近一次类型 21 故障反馈帧的故障码，见 FaultCode；未收到时为 0
+         *
+         * 只在收到类型 21 帧时更新。手册未说明故障清除后是否会再发全 0 帧，当前故障状态
+         * 应结合 `faultBits()` 判断。字节序按小端解析，未经实板确认。
+         */
+        [[nodiscard]] uint32_t faultCode() const {
+            return fault_code_;
+        }
+        /**
+         * @brief 最近一次类型 21 故障反馈帧的告警码，见 WarningCode；未收到时为 0
+         *
+         * 与 `faultCode()` 分别读取时，二者不保证来自同一帧。
+         */
+        [[nodiscard]] uint32_t warningCode() const {
+            return warning_code_;
+        }
+        /**
+         * @brief 最近一次类型 17 参数读取应答；尚未收到任何应答时为空
+         *
+         * 可在任务上下文调用；返回的 index、ok、raw、seq 来自同一帧。
+         */
+        [[nodiscard]] std::optional<ParamReply> paramReply() const;
 
       private:
         /// 协议满量程，非持续工作额定值或机构安全限位。
@@ -309,13 +398,30 @@ namespace motors {
 
         float sign_; ///< 方向符号，正转为 1，反转为 -1
 
+        uint32_t fault_code_ = 0;   ///< 类型 21 故障码，仅 CAN ISR 写
+        uint32_t warning_code_ = 0; ///< 类型 21 告警码，仅 CAN ISR 写
+
+        // 类型 17 应答由 CAN ISR 写、任务读。tag = seq(bit31~17) | ok(bit16) | index(bit15~0)；
+        // ISR 先写 value 再写 tag，读者前后两次读到同一 tag 即说明 value 属于该应答。
+        static_assert(std::atomic<uint32_t>::is_always_lock_free);
+        std::atomic<uint32_t> param_tag_{0};
+        std::atomic<uint32_t> param_value_{0};
+
         /**
          * @brief CAN 接收回调，由 `Can` 在 ISR 上下文广播调用
          *
-         * 只消费本对象自己的合法反馈：Classic 扩展数据帧、8 字节负载、通信类型 2，且电机
-         * ID（bit15~8）与主机 ID（bit7~0）都与配置一致。
+         * 只消费本对象自己的合法应答：Classic 扩展数据帧、8 字节负载，电机 ID（bit15~8）与
+         * 主机 ID（bit7~0）都与配置一致，且通信类型为 2、17 或 21。任一合法应答都喂狗。
          */
         void on_can(const bsp::can::FrameView& frame) noexcept;
+        /**
+         * @brief 保存类型 17 参数读取应答（仅在 ISR 上下文调用）
+         */
+        void on_param_reply(uint32_t id, const uint8_t data[8]) noexcept;
+        /**
+         * @brief 保存类型 21 故障反馈（仅在 ISR 上下文调用）
+         */
+        void on_fault_feedback(const uint8_t data[8]) noexcept;
 
         /**
          * @brief 型号 → 协议量程；型号非法时触发 `Error_Handler()`

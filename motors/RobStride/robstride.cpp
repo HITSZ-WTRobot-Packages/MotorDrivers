@@ -4,7 +4,8 @@
  * @brief   灵足 RobStride 关节电机驱动实现
  *
  * 这里实现了：
- * - 反馈帧的接收过滤与解码（成员回调，由 `bsp::can::Can` 广播）
+ * - 类型 2 反馈、类型 17 参数应答、类型 21 故障反馈的接收过滤与解码（成员回调，由
+ *   `bsp::can::Can` 广播）
  * - 反馈数据到输出轴物理量的换算、圈数展开与软件归零
  * - MIT / 位置(CSP) / 速度 / 电流四种模式的指令打包
  * - 使能、失能、清故障与运行模式写入
@@ -26,12 +27,21 @@ namespace motors
 namespace
 {
 // 通信类型（扩展帧 ID bit28~24）。手册另有 0 获取设备 ID、6 设机械零位、7 改 CAN_ID、
-// 17 参数读取、21 故障反馈、22 数据保存、24 主动上报，本驱动不使用。
-constexpr uint8_t kMitCmd     = 1;  ///< 运控指令：力矩在 ID bit23~8，数据区大端
-constexpr uint8_t kFeedback   = 2;  ///< 反馈：ID bit23~8 携带状态与电机 ID，数据区大端
-constexpr uint8_t kEnable     = 3;  ///< 使能运行
-constexpr uint8_t kStop       = 4;  ///< 停止运行；Byte0 = 1 时清故障
-constexpr uint8_t kParamWrite = 18; ///< 单个参数写入（掉电丢失），数据区小端
+// 22 数据保存、23 改波特率、24 主动上报、25 改协议，本驱动不使用。
+constexpr uint8_t kMitCmd        = 1;  ///< 运控指令：力矩在 ID bit23~8，数据区大端
+constexpr uint8_t kFeedback      = 2;  ///< 反馈：ID bit23~8 携带状态与电机 ID，数据区大端
+constexpr uint8_t kEnable        = 3;  ///< 使能运行
+constexpr uint8_t kStop          = 4;  ///< 停止运行；Byte0 = 1 时清故障
+constexpr uint8_t kParamRead     = 17; ///< 单个参数读取；应答 ID bit23~16 为读取结果，数据区小端
+constexpr uint8_t kParamWrite    = 18; ///< 单个参数写入（掉电丢失），数据区小端
+constexpr uint8_t kFaultFeedback = 21; ///< 故障反馈：Byte0~3 故障码，Byte4~7 告警码
+
+/// 小端读取 4 字节（类型 17/18 数据区为小端；类型 21 手册未写，按小端处理）
+constexpr uint32_t read_u32_le(const uint8_t* p)
+{
+    return static_cast<uint32_t>(p[0]) | static_cast<uint32_t>(p[1]) << 8 |
+           static_cast<uint32_t>(p[2]) << 16 | static_cast<uint32_t>(p[3]) << 24;
+}
 
 // 参数 index（手册 4.1.12 子集）
 constexpr uint16_t kRunMode  = 0x7005; ///< uint8，运行模式
@@ -114,19 +124,92 @@ void RobStrideMotor::on_can(const bsp::can::FrameView& frame) noexcept
 {
     const auto& header = frame.header;
 
-    // 反馈为 Classic 扩展数据帧；硬件过滤器不比较 RTR 与长度，在此严格验帧。
+    // 应答均为 Classic 扩展数据帧；硬件过滤器不比较 RTR 与长度，在此严格验帧。
     if (header.id_type != bsp::can::IdType::Extended ||
         header.format != bsp::can::FrameFormat::Classic ||
         header.type != bsp::can::FrameType::Data || frame.data.size() != 8)
         return;
 
-    // 反馈帧 bit28~24 为类型 2；bit15~8 为电机 ID、bit7~0 为主机 ID，与请求帧方向相反。
-    if ((header.id >> 24) != kFeedback || static_cast<uint8_t>(header.id >> 8) != cfg_.motor_id ||
+    // 电机发给主机的帧：bit15~8 为电机 ID、bit7~0 为主机 ID，与请求帧方向相反。
+    if (static_cast<uint8_t>(header.id >> 8) != cfg_.motor_id ||
         static_cast<uint8_t>(header.id) != cfg_.master_id)
         return;
 
-    decode(frame.data.data(), static_cast<uint8_t>((header.id >> 16) & 0x3FU),
-           static_cast<State>((header.id >> 22) & 0x03U));
+    const uint8_t* data = frame.data.data();
+    switch (header.id >> 24)
+    {
+    case kFeedback:
+        decode(data, static_cast<uint8_t>((header.id >> 16) & 0x3FU),
+               static_cast<State>((header.id >> 22) & 0x03U));
+        break;
+    case kParamRead:
+        on_param_reply(header.id, data);
+        break;
+    case kFaultFeedback:
+        on_fault_feedback(data);
+        break;
+    default:
+        break;
+    }
+}
+
+void RobStrideMotor::on_param_reply(const uint32_t id, const uint8_t data[8]) noexcept
+{
+    watchdog_.feed();
+
+    // Byte0~1 为 index（小端），Byte4~7 为参数值（小端，1 字节参数在 Byte4）。
+    const auto index = static_cast<uint16_t>(data[0] | data[1] << 8);
+    const bool ok    = ((id >> 16) & 0xFFU) == 0x00U;
+    // 15 位序号，0 保留为“尚未收到应答”，回绕时跳过。
+    auto seq = static_cast<uint16_t>(((param_tag_.load(std::memory_order_relaxed) >> 17) + 1) & 0x7FFFU);
+    if (seq == 0)
+        seq = 1;
+
+    // 先写 value 再写 tag；ISR 不会被任务打断，读者靠前后两次 tag 一致判断未被撕裂。
+    param_value_.store(read_u32_le(data + 4), std::memory_order_relaxed);
+    param_tag_.store(static_cast<uint32_t>(seq) << 17 | static_cast<uint32_t>(ok) << 16 | index,
+                     std::memory_order_release);
+}
+
+void RobStrideMotor::on_fault_feedback(const uint8_t data[8]) noexcept
+{
+    watchdog_.feed();
+
+    fault_code_   = read_u32_le(data);
+    warning_code_ = read_u32_le(data + 4);
+}
+
+std::optional<RobStrideMotor::ParamReply> RobStrideMotor::paramReply() const
+{
+    // CAN ISR 可能在两次读取之间写入新应答，此时 tag 改变，重读即可；单核上必然收敛。
+    for (;;)
+    {
+        const uint32_t tag   = param_tag_.load(std::memory_order_acquire);
+        const uint32_t value = param_value_.load(std::memory_order_relaxed);
+        if (param_tag_.load(std::memory_order_acquire) != tag)
+            continue;
+        const auto seq = static_cast<uint16_t>(tag >> 17);
+        if (seq == 0)
+            return std::nullopt; // 尚未收到任何应答
+        return ParamReply{ .index = static_cast<uint16_t>(tag),
+                           .ok    = ((tag >> 16) & 1U) != 0,
+                           .raw   = value,
+                           .seq   = seq };
+    }
+}
+
+float RobStrideMotor::ParamReply::asFloat() const
+{
+    return std::bit_cast<float>(raw);
+}
+
+bsp::can::SendResult RobStrideMotor::readParam(const uint16_t index) const
+{
+    // Byte0~1 index 小端，其余为 0。
+    const uint8_t data[8] = {
+        static_cast<uint8_t>(index), static_cast<uint8_t>(index >> 8), 0, 0, 0, 0, 0, 0
+    };
+    return send(make_id(kParamRead, cfg_.master_id, cfg_.motor_id), data);
 }
 
 float RobStrideMotor::unwrapped_angle() const
@@ -309,15 +392,16 @@ void RobStrideMotor::setInternalMIT(const float t_ff, const float p_ref, const f
 bsp::can::Status RobStrideMotor::CAN_FilterInit(bsp::can::Can& can, const uint32_t filter_index,
                                                 const uint8_t master_id)
 {
-    // 只比较通信类型（bit28~24）与主机 ID（bit7~0）；故障 / 状态位与电机 ID 由回调过滤。
+    // 只比较目标地址（bit7~0）= 主机 ID：类型 2、17、21 的编号无法用同一掩码单独选出，
+    // 通信类型、电机 ID 与故障 / 状态位均由回调过滤。
     // can_driver2 的 index 语义随后端而定：bxCAN 为 filter bank 编号，FDCAN 为扩展 ID
     // 过滤器数组内的 element 下标，两者不可互换。命中帧写入 FIFO0（与 DM 一致）。
     const bsp::can::IdFilter filter{ .index   = filter_index,
                                      .id_type = bsp::can::IdType::Extended,
                                      .mode    = bsp::can::FilterMode::Mask,
                                      .action  = bsp::can::FilterAction::Fifo0,
-                                     .id1     = make_id(kFeedback, 0, master_id),
-                                     .id2     = (0x1FU << 24) | 0xFFU };
+                                     .id1     = master_id,
+                                     .id2     = 0xFFU };
     return can.configure_filter(filter);
 }
 
