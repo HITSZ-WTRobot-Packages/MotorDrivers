@@ -1,7 +1,7 @@
 /**
  * @file    robstride.cpp
  * @date    2026-12-15
- * @brief   灵足 robStride03 关节电机驱动实现
+ * @brief   灵足 RobStride 关节电机驱动实现
  *
  * 这里实现了：
  * - 类型 2 反馈帧的接收过滤与解码（成员回调，由 `bsp::can::Can` 在 ISR 广播）
@@ -37,8 +37,14 @@ constexpr float kHalfSpanDeg = robstride::kPosMaxRad * kDegPerRad;
 }
 } // namespace
 
-RobStrideMotor::RobStrideMotor(const Config& cfg) : cfg_(cfg), sign_(cfg_.reverse ? -1.0f : 1.0f)
+RobStrideMotor::RobStrideMotor(const Config& cfg) :
+    cfg_(cfg), profile_(profileFor(cfg.type)), sign_(cfg.reverse ? -1.0f : 1.0f)
 {
+    if (!profile_)
+    {
+        Error_Handler();
+        return;
+    }
     // 借用回调：本对象必须在 Can::start() 之前构造，并存活到该总线不再使用。
     if (cfg_.can.register_callback<&RobStrideMotor::on_can>(*this) != bsp::can::Status::Ok)
         Error_Handler();
@@ -53,8 +59,8 @@ void RobStrideMotor::on_can(const bsp::can::FrameView& frame) noexcept
         return;
 
     // 类型 2 严格地址验帧：类型、电机 CAN_ID（bit8~15）、主机 CAN_ID（bit7~0）全匹配。
-    const auto fb = robstride::decode_feedback(frame.header.id, frame.data, cfg_.motor_id,
-                                               cfg_.master_id);
+    const auto fb = robstride::decode_feedback(*profile_, frame.header.id, frame.data,
+                                               cfg_.motor_id, cfg_.master_id);
     if (!fb)
         return;
 
@@ -65,8 +71,7 @@ void RobStrideMotor::decode(const robstride::Feedback& fb) noexcept
 {
     const float raw_deg = fb.angle_rad * kDegPerRad;
 
-    // 反馈角度按 ±720° 窗口编码，跨边界按回绕累计圈数。相邻帧物理增量远小于
-    // 1440° 全跨度（输出轴最高约 200 rpm），跳变只能是窗口回绕；首帧不检测。
+    // 按 ±720° 窗口回绕累计圈数；要求相邻有效帧实际转角小于半跨度，首帧不检测。
     if (has_feedback_)
     {
         const float delta = raw_deg - feedback_angle_deg_;
@@ -79,7 +84,7 @@ void RobStrideMotor::decode(const robstride::Feedback& fb) noexcept
     has_feedback_       = true;
     const float angle = static_cast<float>(wrap_count_) * (2.0f * kHalfSpanDeg) + raw_deg;
 
-    // 协议本身即输出轴口径，不再除 9:1。
+    // 协议本身即输出轴口径，不再折算内置减速比。
     motor_angle_deg_.store(angle, std::memory_order_relaxed);
     velocity_rpm_.store(sign_ * fb.velocity_rad_s * kRpmPerRad_s, std::memory_order_relaxed);
     torque_nm_.store(sign_ * fb.torque_nm, std::memory_order_relaxed);
@@ -102,14 +107,14 @@ void RobStrideMotor::setCurrent(const float current)
     {
         // 力矩输入（Nm）：运控帧退化为纯力矩（Kp=Kd=0 时 p/v 项不产生力矩）。
         const auto frame =
-                robstride::encode_mit(cfg_.motor_id, sign_ * current, 0.0f, 0.0f, 0.0f, 0.0f);
+                robstride::encode_mit(*profile_, cfg_.motor_id, sign_ * current, 0, 0, 0, 0);
         if (frame)
             (void)send(*frame);
         break;
     }
     case Mode::Cur:
-        // 电流输入（A）：写 iq_ref（±43），电机侧 q 轴电流，不做力矩换算。
-        if (robstride::in_range(current, -robstride::kIqMaxA, robstride::kIqMaxA))
+        // 电流输入（A）：写电机侧 q 轴电流，不做力矩换算。
+        if (robstride::in_range(current, -profile_->current_a, profile_->current_a))
             (void)writeParamF32(robstride::ParamIndex::IqRef, sign_ * current);
         break;
     default:
@@ -122,15 +127,13 @@ void RobStrideMotor::setInternalVelocity(const float rpm, const float maxi)
     if (cfg_.mode != Mode::Vel)
         return;
 
-    // 速度参考换算到协议 rad/s（±20），与方向一致。
     const float ref_rad_s = sign_ * rpm * kRadPerRpm;
-    if (!robstride::in_range(ref_rad_s, -robstride::kVelMaxRad_s, robstride::kVelMaxRad_s))
+    if (!robstride::in_range(ref_rad_s, -profile_->velocity_rad_s, profile_->velocity_rad_s))
         return;
 
     if (maxi != kNoLimit)
     {
-        // 限幅必须先于参考被受理；限幅为幅值（0~43 A），负值或非有限视为无效。
-        if (!robstride::in_range(maxi, 0.0f, robstride::kLimitCurMaxA))
+        if (!robstride::in_range(maxi, 0.0f, profile_->current_a))
             return;
         if (!accepted(writeParamF32(robstride::ParamIndex::LimitCur, maxi)))
             return;
@@ -150,9 +153,8 @@ void RobStrideMotor::setInternalPosition(const float pos, const float maxv)
 
     if (maxv != kNoLimit)
     {
-        // 限幅必须先于参考被受理；限幅为幅值（0~20 rad/s），负值或非有限视为无效。
         const float maxv_rad_s = maxv * kRadPerRpm;
-        if (!robstride::in_range(maxv_rad_s, 0.0f, robstride::kLimitSpdMaxRad_s))
+        if (!robstride::in_range(maxv_rad_s, 0.0f, profile_->velocity_rad_s))
             return;
         if (!accepted(writeParamF32(robstride::ParamIndex::LimitSpd, maxv_rad_s)))
             return;
@@ -168,7 +170,7 @@ void RobStrideMotor::setInternalMIT(const float t_ff, const float p_ref, const f
 
     // p_ref 经软件零点与方向映射后进 ±4π rad 窗口；v_ref 是 MIT 速度项（p_ref 的
     // 导数语义），按 deg/s -> rad/s 换算，不走 rpm。任一量越界则整帧不发。
-    const auto frame = robstride::encode_mit(cfg_.motor_id, sign_ * t_ff,
+    const auto frame = robstride::encode_mit(*profile_, cfg_.motor_id, sign_ * t_ff,
                                              kRadPerDeg * toMotorDeg(p_ref),
                                              sign_ * v_ref * kRadPerDeg, kp, kd);
     if (frame)
@@ -192,7 +194,9 @@ bsp::can::SendResult RobStrideMotor::clearFault()
 
 bsp::can::SendResult RobStrideMotor::writeMode()
 {
-    return writeParamU8(robstride::ParamIndex::RunMode, static_cast<std::uint8_t>(cfg_.mode));
+    const auto value = cfg_.mode == Mode::Pos ? profile_->csp_mode
+                                              : static_cast<std::uint8_t>(cfg_.mode);
+    return writeParamU8(robstride::ParamIndex::RunMode, value);
 }
 
 bsp::can::SendResult RobStrideMotor::send(const robstride::TxFrame& frame) const

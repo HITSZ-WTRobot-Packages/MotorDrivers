@@ -1,14 +1,14 @@
 /**
  * @file    robstride.hpp
  * @date    2026-12-15
- * @brief   灵足 robStride03 关节电机驱动
+ * @brief   灵足 RobStride RS03、RS05、RS06 关节电机驱动
  *
- * 依据本地手册《product_manual_robStride03》：CAN 2.0 扩展帧、1 Mbps，协议编解码
+ * 使用私有 CAN 2.0 扩展帧、1 Mbps，协议编解码
  * 见 robstride_protocol.hpp。本类只做反馈解码、能力接口与指令打包，不做通用参数
  * 管理、参数持久化（类型 22）或硬件设零（类型 6）。
  *
  * 单位与口径：
- * - 协议角度/速度/力矩均为负载端（输出轴）口径，电机内部 9:1 减速已含在反馈中，
+ * - 协议角度/速度/力矩均为负载端（输出轴）口径，电机内部减速已含在反馈中，
  *   驱动不再除减速比；对外统一 deg / rpm / Nm。
  * - 反馈角度按 4.1 表 ±4π rad（±720°）窗口编码，跨边界按回绕累计圈数展开成连续
  *   角度（与 DJI/DM 同法）；若实测为饱和截断而非回绕，需按实测调整。
@@ -52,7 +52,7 @@ namespace motors
 {
 
 /**
- * @brief 灵足 robStride03 关节电机驱动对象
+ * @brief 灵足 RobStride 关节电机驱动对象
  */
 class RobStrideMotor final : public IMotor
 {
@@ -62,11 +62,25 @@ public:
      */
     enum class Type
     {
-        RS03, ///< robStride03：48 V / 20 Nm 额定 / 60 Nm 峰值 / 9:1
+        RS03, ///< 本地旧版协议，力矩 ±60 Nm，速度 ±20 rad/s
+        RS05, ///< CAN 2.0，力矩 ±5.5 Nm，速度 ±50 rad/s
+        RS06, ///< CAN 2.0，力矩 ±36 Nm，速度 ±50 rad/s
     };
 
+    /// 构造时按型号绑定一份只读量程，避免在 CAN ISR 中查表。
+    [[nodiscard]] static constexpr const robstride::Profile* profileFor(Type type) noexcept
+    {
+        switch (type)
+        {
+        case Type::RS03: return &robstride::kRS03;
+        case Type::RS05: return &robstride::kRS05;
+        case Type::RS06: return &robstride::kRS06;
+        }
+        return nullptr;
+    }
+
     /**
-     * @brief 驱动器运行模式（写入参数 run_mode 0x7005）
+     * @brief 驱动逻辑模式，Pos 的线上编号取决于型号，不直接转换为 run_mode。
      */
     enum class Mode : std::uint8_t
     {
@@ -77,7 +91,7 @@ public:
     };
 
     /**
-     * @brief robStride03 配置
+     * @brief RobStride 配置
      */
     struct Config
     {
@@ -168,7 +182,7 @@ public:
     /**
      * @brief 下发最低层输出
      * @param current MIT 模式：力矩，单位 Nm（类型 1 纯力矩帧，Kp=Kd=0）；
-     *                电流模式：Iq 电流，单位 A（参数 iq_ref，±43）
+     *                电流模式：Iq 电流，单位 A（参数 iq_ref，范围见型号 Profile）
      *
      * 模式不符或输入非有限、超出量程时不发送。
      */
@@ -181,8 +195,8 @@ public:
     }
     /**
      * @brief 发送内部速度参考（仅速度模式）
-     * @param rpm 速度参考，单位 rpm（换算到 ±20 rad/s 写入 spd_ref）
-     * @param maxi 电流限制，单位 A（写入 limit_cur，0~43）；传 kNoLimit 跳过限幅帧，
+     * @param rpm 速度参考，单位 rpm（换算到 rad/s 写入 spd_ref）
+     * @param maxi 电流限制，单位 A（写入 limit_cur）；传 kNoLimit 跳过限幅帧，
      *             保留驱动器当前限幅
      *
      * 带限幅时先发 limit_cur 帧并确认受理，再发 spd_ref；限幅未受理则不发参考。
@@ -198,7 +212,7 @@ public:
     /**
      * @brief 发送内部位置参考（仅位置模式 CSP）
      * @param pos 位置参考，单位 deg（经软件零点与方向映射后写入 loc_ref）
-     * @param maxv 速度限制，单位 rpm（写入 limit_spd，0~20 rad/s）；传 kNoLimit 跳过
+     * @param maxv 速度限制，单位 rpm（换算到 rad/s 写入 limit_spd）；传 kNoLimit 跳过
      *             限幅帧，保留驱动器当前限幅
      *
      * 带限幅时先发 limit_spd 帧并确认受理，再发 loc_ref；限幅未受理则不发参考。
@@ -209,11 +223,11 @@ public:
     [[nodiscard]] bool supportsInternalMIT() const override { return cfg_.mode == Mode::MIT; }
     /**
      * @brief 发送运控模式控制指令（仅 MIT 模式）
-     * @param t_ff 前馈力矩，单位 Nm（映射 ±60）
+     * @param t_ff 前馈力矩，单位 Nm，量程由型号决定
      * @param p_ref 位置参考，单位 deg（经软件零点与方向映射，映射 ±720°）
-     * @param v_ref 速度参考，单位 deg/s（MIT 速度项，p_ref 的导数语义，映射 ±20 rad/s）
-     * @param kp 刚度（映射 0~5000）
-     * @param kd 阻尼（映射 0~100）
+     * @param v_ref 速度参考，单位 deg/s（MIT 速度项，p_ref 的导数）
+     * @param kp 刚度，按型号量程编码
+     * @param kd 阻尼，按型号量程编码
      *
      * 模式不符或任一量非有限、超出量程时不发送。
      */
@@ -246,6 +260,7 @@ public:
 
 private:
     Config cfg_;   ///< 构造时保存的配置
+    const robstride::Profile* const profile_; ///< 两个方向共享的协议量程
     float  sign_;  ///< 方向符号：正转 1，反转 -1
 
     service::Watchdog watchdog_; ///< 反馈存活看门狗，收到合法反馈帧即喂食

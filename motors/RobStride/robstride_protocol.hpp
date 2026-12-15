@@ -3,15 +3,14 @@
  * @date    2026-12-15
  * @brief   灵足 robStride 关节电机 CAN 协议编解码（板级无关）
  *
- * 依据本地手册《product_manual_robStride03》第 4 章：
+ * 依据 RS03、RS05、RS06 手册第 4 章的私有 CAN 2.0 协议：
  * - CAN 2.0 扩展帧（29 位 ID），经典 8 字节数据区；
  *   ID 布局：bit28~24 通信类型 | bit23~8 数据区 2 | bit7~0 目标地址。
  * - 字节序按帧族区分：类型 1/2 为大端（高字节在前），类型 18 参数为小端。
  *
  * 本头文件只做协议位编解码与量程映射，不依赖 CAN 驱动类、HAL 或板级配置，
  * 全部函数 `constexpr`，可在主机/ARM 上做编译期验证。
- * 所有量程取手册 4.1 表：角度 ±4π rad（±720°，输出轴）、速度 ±20 rad/s、
- * 力矩 ±60 Nm、Kp 0~5000、Kd 0~100、iq ±43 A。
+ * 各型号共用输出轴角度 ±4π rad（±720°）；其余量程由同一型号配置供收发两端使用。
  */
 #pragma once
 
@@ -46,24 +45,34 @@ enum class CommType : std::uint8_t
  */
 enum class ParamIndex : std::uint16_t
 {
-    RunMode   = 0x7005, ///< 运行模式，uint8：0 运控 / 1 位置(CSP) / 2 速度 / 3 电流
-    IqRef     = 0x7006, ///< 电流模式 Iq 指令，float，±43 A
-    SpdRef    = 0x700A, ///< 速度模式转速指令，float，±20 rad/s
+    RunMode   = 0x7005, ///< uint8：0 运控 / 2 速度 / 3 电流；CSP 编号取决于协议版本
+    IqRef     = 0x7006, ///< 电流模式 Iq 指令，float，A
+    SpdRef    = 0x700A, ///< 速度模式转速指令，float，rad/s
     LocRef    = 0x7016, ///< 位置模式角度指令，float，rad
-    LimitSpd  = 0x7017, ///< 位置模式速度限制，float，0~20 rad/s
-    LimitCur  = 0x7018, ///< 速度/位置模式电流限制，float，0~43 A
+    LimitSpd  = 0x7017, ///< 位置模式速度限制，float，rad/s
+    LimitCur  = 0x7018, ///< 速度/位置模式电流限制，float，A
 };
 
-// ---- 4.1 表映射量程（输出轴口径，电机内部 9:1 已含在反馈中）----
-inline constexpr float kPosMinRad       = -4.0f * kPi; ///< 目标/当前角度下限（-4π rad = -720°）
-inline constexpr float kPosMaxRad       = 4.0f * kPi;  ///< 目标/当前角度上限（+4π rad = +720°）
-inline constexpr float kVelMaxRad_s     = 20.0f;      ///< 目标/当前角速度上限，rad/s
-inline constexpr float kTorqueMaxNm     = 60.0f;      ///< 目标/当前力矩上限，Nm
-inline constexpr float kKpMax           = 5000.0f;    ///< MIT 刚度上限
-inline constexpr float kKdMax           = 100.0f;     ///< MIT 阻尼上限
-inline constexpr float kIqMaxA          = 43.0f;      ///< iq_ref 上限，A
-inline constexpr float kLimitCurMaxA    = 43.0f;      ///< limit_cur 上限，A
-inline constexpr float kLimitSpdMaxRad_s = 20.0f;     ///< limit_spd 上限，rad/s
+inline constexpr float kPosMaxRad = 4.0f * kPi;
+inline constexpr float kPosMinRad = -kPosMaxRad;
+
+/// 协议满量程，非持续工作额定值或机构安全限位。
+struct Profile
+{
+    float        velocity_rad_s; ///< 类型 1/2、spd_ref、limit_spd
+    float        torque_nm;      ///< 类型 1/2
+    float        kp_max;
+    float        kd_max;
+    float        current_a;      ///< iq_ref、limit_cur
+    std::uint8_t csp_mode;       ///< 写入 0x7005 的周期同步位置模式编号
+};
+
+// RS03 沿用本地 product_manual_robStride03 §4.2.5；RS05/06 采用厂商 CAN2.0
+// User Manual 260713 §4.1、§4.3（1 为 PP，5 为 CSP）。RS06 电流按型号手册
+// 0x7006/0x7018 的 57 A，不采用 EDULITE_A3 跨型号汇总表的 27 A。
+inline constexpr Profile kRS03{ 20.0f, 60.0f, 5000.0f, 100.0f, 43.0f, 1 };
+inline constexpr Profile kRS05{ 50.0f,  5.5f,  500.0f,   5.0f, 11.0f, 5 };
+inline constexpr Profile kRS06{ 50.0f, 36.0f, 5000.0f, 100.0f, 57.0f, 5 };
 
 /**
  * @brief 反馈故障位（类型 2 反馈 ID bit16~21，0 无 1 有）
@@ -72,10 +81,11 @@ enum class FeedbackFault : std::uint8_t
 {
     None         = 0,
     UnderVoltage = 1U << 0, ///< ID bit16 欠压故障
-    OverCurrent  = 1U << 1, ///< ID bit17 过流
+    OverCurrent  = 1U << 1, ///< ID bit17 过流（RS05/06 中文手册称驱动故障）
     OverTemp     = 1U << 2, ///< ID bit18 过温
     MagEncoder   = 1U << 3, ///< ID bit19 磁编码故障
-    HallEncoder  = 1U << 4, ///< ID bit20 HALL 编码故障
+    HallEncoder  = 1U << 4, ///< ID bit20 RS03 旧协议：HALL 编码故障
+    StallOverload = 1U << 4, ///< ID bit20 RS05/06：堵转过载
     Uncalibrated = 1U << 5, ///< ID bit21 未标定
 };
 
@@ -95,8 +105,8 @@ enum class DriveState : std::uint8_t
 struct Feedback
 {
     float        angle_rad;      ///< 当前角度，rad（映射 ±4π rad）
-    float        velocity_rad_s; ///< 当前角速度，rad/s（映射 ±20 rad/s）
-    float        torque_nm;      ///< 当前力矩，Nm（映射 ±60 Nm）
+    float        velocity_rad_s; ///< 当前角速度，rad/s
+    float        torque_nm;      ///< 当前力矩，Nm
     float        temperature_c;  ///< 当前温度，℃（Byte6~7 = ℃×10）
     std::uint8_t fault_bits;     ///< 故障位，见 FeedbackFault
     DriveState   drive_state;    ///< 模式状态，见 DriveState
@@ -163,26 +173,28 @@ struct TxFrame
  * 力矩编码放 ID bit23~8；数据区 Byte0~7 依次为目标角度、目标角速度、Kp、Kd，
  * 各 16 位，大端（高字节在前）。
  *
+ * @param profile     目标电机的协议量程，与反馈解码一致
  * @param motor_id    目标电机 CAN_ID（bit7~0）
- * @param torque_nm   力矩，Nm（映射 ±60）
+ * @param torque_nm   力矩，Nm
  * @param pos_rad     目标角度，rad（映射 ±4π）
- * @param vel_rad_s   目标角速度，rad/s（映射 ±20）
- * @param kp          刚度（映射 0~5000）
- * @param kd          阻尼（映射 0~100）
+ * @param vel_rad_s   目标角速度，rad/s
+ * @param kp          刚度
+ * @param kd          阻尼
  * @return 编码结果；任一量非有限或超出量程返回 `std::nullopt`（无效不发）
  */
-[[nodiscard]] constexpr std::optional<TxFrame> encode_mit(const std::uint8_t  motor_id,
+[[nodiscard]] constexpr std::optional<TxFrame> encode_mit(const Profile&      profile,
+                                                          const std::uint8_t  motor_id,
                                                           const float         torque_nm,
                                                           const float         pos_rad,
                                                           const float         vel_rad_s,
                                                           const float         kp,
                                                           const float         kd) noexcept
 {
-    const auto t   = quantize(torque_nm, -kTorqueMaxNm, kTorqueMaxNm);
+    const auto t   = quantize(torque_nm, -profile.torque_nm, profile.torque_nm);
     const auto p   = quantize(pos_rad, kPosMinRad, kPosMaxRad);
-    const auto v   = quantize(vel_rad_s, -kVelMaxRad_s, kVelMaxRad_s);
-    const auto kpc = quantize(kp, 0.0f, kKpMax);
-    const auto kdc = quantize(kd, 0.0f, kKdMax);
+    const auto v   = quantize(vel_rad_s, -profile.velocity_rad_s, profile.velocity_rad_s);
+    const auto kpc = quantize(kp, 0.0f, profile.kp_max);
+    const auto kdc = quantize(kd, 0.0f, profile.kd_max);
     if (!t || !p || !v || !kpc || !kdc)
         return std::nullopt;
 
@@ -268,6 +280,7 @@ struct TxFrame
  * 两者必须与本机配置完全一致才接受。数据区 Byte0~7 依次为角度、角速度、力矩、
  * 温度（℃×10），各 16 位大端；温度手册未注明符号，按有符号处理。
  *
+ * @param profile   反馈电机的协议量程
  * @param id        29 位扩展帧 ID
  * @param data      8 字节数据区
  * @param motor_id  期望的电机 CAN_ID
@@ -275,7 +288,7 @@ struct TxFrame
  * @return 解码结果；类型不符、地址不符或长度非 8 返回 `std::nullopt`
  */
 [[nodiscard]] constexpr std::optional<Feedback>
-decode_feedback(const std::uint32_t id, const std::span<const std::uint8_t> data,
+decode_feedback(const Profile& profile, const std::uint32_t id, std::span<const std::uint8_t> data,
                 const std::uint8_t motor_id, const std::uint8_t master_id) noexcept
 {
     if (data.size() != 8)
@@ -292,8 +305,8 @@ decode_feedback(const std::uint32_t id, const std::span<const std::uint8_t> data
 
     Feedback fb{};
     fb.angle_rad      = dequantize(code16(0), kPosMinRad, kPosMaxRad);
-    fb.velocity_rad_s = dequantize(code16(2), -kVelMaxRad_s, kVelMaxRad_s);
-    fb.torque_nm      = dequantize(code16(4), -kTorqueMaxNm, kTorqueMaxNm);
+    fb.velocity_rad_s = dequantize(code16(2), -profile.velocity_rad_s, profile.velocity_rad_s);
+    fb.torque_nm      = dequantize(code16(4), -profile.torque_nm, profile.torque_nm);
     fb.temperature_c  = static_cast<float>(static_cast<std::int16_t>(code16(6))) * 0.1f;
     fb.fault_bits     = static_cast<std::uint8_t>((id >> 16) & 0x3FU);
     fb.drive_state    = static_cast<DriveState>((id >> 22) & 0x03U);
