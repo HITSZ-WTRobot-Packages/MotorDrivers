@@ -138,7 +138,8 @@ public:
 
         bool  auto_zero      = false; ///< 上电收够一段稳定反馈后，是否自动把当前角度设为零点
         bool  reverse        = false; ///< 是否反转输出方向
-        float reduction_rate = 1.0f;  ///< 外接减速比（不含电机内置减速）
+        float reduction_rate = 1.0f;  ///< 外接减速比（不含电机内置减速）；非有限、非正或
+                                      ///< 倒数溢出时按 1.0 处理
         bool  bit_rate_switch = true; ///< 发送帧是否开启 BRS，须与电机及宿主 FDCAN 数据段配置一致
     };
 
@@ -255,7 +256,8 @@ public:
      * - `t_ff` 使用电机输出轴 Nm
      * - `kp`、`kd` 为电机侧协议值，量程随型号而定
      *
-     * 各量超出协议量程时限幅后发送；任一量非有限时不发送。
+     * 各量超出协议量程时限幅后发送；任一量非有限时不发送。deg→rad 换算用 double 中间
+     * 类型，有限超量程输入不会因 float 中间溢出被整帧丢弃。
      */
     void setInternalMIT(float t_ff, float p_ref, float v_ref, float kp, float kd) override;
 
@@ -377,8 +379,10 @@ private:
     [[nodiscard]] float unwrapped_angle() const;
     /**
      * @brief 输出轴角度（deg）→ 电机展开角度（rad），叠加零点、方向与外接减速比
+     *
+     * 中间计算用 double，避免 deg→rad 乘法在 float 域溢出。
      */
-    [[nodiscard]] float to_motor_rad(float deg) const;
+    [[nodiscard]] double to_motor_rad(float deg) const;
 
     /**
      * @brief 发送一帧 CAN FD 扩展数据帧（BRS 由配置决定）
@@ -388,6 +392,7 @@ private:
      * @brief 下发速度 / 位置 / 电流模式的参考或限幅（通信类型 18，RAM 生效）
      *
      * 只用于 iq_ref、spd_ref、loc_ref、limit_cur、limit_spd 等驱动指令，不用于修改电机配置。
+     * value 非有限（NaN / Inf）时不发送，返回 `SendResult::InvalidFrame`。
      */
     [[nodiscard]] bsp::can::SendResult write_param(uint16_t index, float value) const;
 };

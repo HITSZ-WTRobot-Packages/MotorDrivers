@@ -59,10 +59,12 @@ constexpr uint32_t make_id(const uint8_t type, const uint16_t data, const uint8_
 }
 
 /// 物理量限幅到 [min, max] 后线性映射为 16 位编码；调用方须先排除非有限值。
-constexpr uint16_t float_to_uint(const float x, const float min, const float max)
+/// 入参与限幅在 double 域完成：有限超量程值不会因 float 换算中间溢出而丢帧，
+/// 收窄到 16 位编码前先限幅。
+constexpr uint16_t float_to_uint(const double x, const double min, const double max)
 {
-    const float normalized = (std::clamp(x, min, max) - min) / (max - min);
-    return static_cast<uint16_t>(normalized * 65535.0f);
+    const double normalized = (std::clamp(x, min, max) - min) / (max - min);
+    return static_cast<uint16_t>(normalized * 65535.0);
 }
 
 /// 16 位编码 → 物理量（`float_to_uint` 的逆映射）
@@ -115,10 +117,16 @@ RobStrideMotor::RobStrideMotor(const Config& cfg) :
     if (!bsp::can::Can::SupportsFD)
         Error_Handler();
 
-    // 非法减速比回退为 1，后续收发统一使用规范化后的值。
-    if (!(cfg_.reduction_rate > 0))
+    // 非法减速比（非有限、非正）回退为 1，后续收发统一使用规范化后的值。
+    if (!std::isfinite(cfg_.reduction_rate) || !(cfg_.reduction_rate > 0))
         cfg_.reduction_rate = 1.0f;
     inv_reduction_rate_ = 1.0f / cfg_.reduction_rate; // 取倒数将除法转为乘法
+    // 极小正减速比会使倒数溢出为 Inf，污染角度 / 速度反馈，同样回退为 1。
+    if (!std::isfinite(inv_reduction_rate_))
+    {
+        cfg_.reduction_rate    = 1.0f;
+        inv_reduction_rate_ = 1.0f;
+    }
 
     angle_zero_ = cfg_.default_angle_zero;
 
@@ -171,9 +179,11 @@ float RobStrideMotor::unwrapped_angle() const
     return static_cast<float>(feedback_.count) * kHalfSpanDeg * 2 + feedback_.angle;
 }
 
-float RobStrideMotor::to_motor_rad(const float deg) const
+double RobStrideMotor::to_motor_rad(const float deg) const
 {
-    return DEG2RAD(angle_zero_ + sign_ * deg * cfg_.reduction_rate);
+    // double 中间计算：deg→rad 的乘法不因 float 域溢出把有限输入变成 Inf。
+    return DEG2RAD(static_cast<double>(angle_zero_) +
+                   static_cast<double>(sign_ * deg) * cfg_.reduction_rate);
 }
 
 void RobStrideMotor::resetAngle()
@@ -287,7 +297,7 @@ void RobStrideMotor::setInternalPosition(const float pos, const float maxv)
         return;
 
     // loc_ref 为 float 弧度，不是类型 1 的 16 位角度字段，因此不套用 ±12.57 rad 窗口。
-    const float pos_rad = to_motor_rad(pos);
+    const double pos_rad = to_motor_rad(pos);
     if (!std::isfinite(pos_rad))
         return;
 
@@ -320,11 +330,17 @@ void RobStrideMotor::setInternalMIT(const float t_ff, const float p_ref, const f
 
     // MIT 五元组里的 `v_ref` 不是普通速度模式的目标转速，而是与 `p_ref` 配套的速度项，
     // 通常可以理解成位置参考的导数。因此这里按 deg/s -> rad/s 换算，而不是走 rpm 语义。
-    const float p = to_motor_rad(p_ref);
-    const float v = sign_ * DEG2RAD(v_ref) * cfg_.reduction_rate;
-    const float t = sign_ * t_ff;
-    if (!std::isfinite(p) || !std::isfinite(v) || !std::isfinite(t) || !std::isfinite(kp) ||
-        !std::isfinite(kd))
+    // 先拒绝原始 NaN/Inf 输入；deg→rad 用 double 中间类型换算，有限超量程输入不会因
+    // 中间溢出被整帧丢弃，收窄到编码前按协议量程限幅。
+    if (!std::isfinite(t_ff) || !std::isfinite(p_ref) || !std::isfinite(v_ref) ||
+        !std::isfinite(kp) || !std::isfinite(kd))
+        return;
+
+    const double p = to_motor_rad(p_ref);
+    const double v = static_cast<double>(sign_) * DEG2RAD(static_cast<double>(v_ref)) *
+                     cfg_.reduction_rate;
+    const double t = static_cast<double>(sign_) * t_ff;
+    if (!std::isfinite(p) || !std::isfinite(v) || !std::isfinite(t))
         return;
 
     // 先在 MCU 侧限幅到协议量程，再压成 16 位编码。
@@ -389,6 +405,10 @@ bsp::can::SendResult RobStrideMotor::send(const uint32_t id, const uint8_t (&dat
 
 bsp::can::SendResult RobStrideMotor::write_param(const uint16_t index, const float value) const
 {
+    // 发送边界护栏：NaN / Inf 参数不上总线。
+    if (!std::isfinite(value))
+        return bsp::can::SendResult::InvalidFrame;
+
     // Byte0~1 index 小端，Byte2~3 为 0，Byte4~7 为 IEEE-754 单精度小端。
     const auto    raw     = std::bit_cast<uint32_t>(value);
     const uint8_t data[8] = { static_cast<uint8_t>(index),     static_cast<uint8_t>(index >> 8),
