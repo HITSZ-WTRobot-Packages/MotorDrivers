@@ -1,7 +1,7 @@
 /**
  * @file    robstride.cpp
  * @date    2026-12-16
- * @author  Wleaf
+ * @author  Wleaf 水水水
  * @brief   灵足 RobStride CAN FD 关节电机驱动实现
  *
  * 这里实现了：
