@@ -69,7 +69,7 @@ CAN FD 扩展帧（29 位 ID）、8 字节数据区。扩展 ID 为 `bit28~24 �
 
 ### 速率与 BRS
 
-手册只写了“CANFD 通信，波特率 5Mbps”，类型 23 可改为 1 / 2 / 3 / 4 / 5 M，**没有写明仲裁段速率与是否使用 BRS**。驱动只决定发送帧的 BRS 位（`Config::bit_rate_switch`，默认 `true`，即数据段切换到更高速率）；仲裁段、数据段的位时序由宿主在 CubeMX 中配置 FDCAN，必须与电机实际速率一致。上板前请用上位机或示波器确认电机的实际帧格式，再确定 BRS 与位时序。
+手册说明了“CANFD 通信，类型 23 可改为 1 / 2 / 3 / 4 / 5 M，。驱动只决定发送帧的 BRS 位（`Config::bit_rate_switch`，默认 `true`，即数据段切换到更高速率）；仲裁段、数据段的位时序由宿主在 CubeMX 中配置 FDCAN，必须与电机实际速率一致。上板前请用上位机或示波器确认电机的实际帧格式，再确定 BRS 与位时序。
 
 构造时若 can_driver2 不是 FDCAN 后端（`Can::SupportsFD == false`），会触发 `Error_Handler()`。
 
