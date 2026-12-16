@@ -16,7 +16,7 @@
 
 ## 模式与能力的对应关系
 
-`Config::mode` 必须与电机的 run_mode 一致，能力接口随模式变化；模式不符的指令不发送。run_mode 由灵足上位机配置，驱动和业务层都不写入。
+`Config::mode` 必须与电机的 run_mode 一致，能力接口随模式变化；模式不符的指令不发送。非 MIT 模式上电后默认处于 MIT 模式（`run_mode` 类型 18 写入掉电丢失），宿主可在失能态调用 `writeMode()` 将 `Config::mode` 写入电机后再使能。
 
 - `Mode::MIT`（运控模式，run_mode 0）
   - `defaultControlMode() == InternalMIT`
@@ -34,7 +34,7 @@
 
 速度、位置指令带限幅参数时，先发限幅帧，受理后才发参考帧；传 `kNoLimit` 则跳过限幅帧，沿用电机当前限幅。
 
-本驱动只负责驱动电机，不读写电机配置：运行模式、CAN 速率、CAN 超时、主动上报、CAN_ID 等都在灵足上位机中设置。手册的非 MIT 模式启动顺序是先写 run_mode 再使能，而类型 18 写入掉电丢失；若上位机设置的 run_mode 掉电后不能保持，速度、位置、电流模式在断电重启后需要重新用上位机配置。选择控制器模式也不会修改电机模式。两个通用控制器即使使用 `InternalMIT`，也只走外部 PID 后调用 `setCurrent()`，不发送 MIT 五元组。
+电机持久配置（CAN 速率、CAN_ID、主动上报、机械零位等）仍由灵足上位机完成；RAM 单个参数（通信类型 18，掉电丢失）可通过 `writeParam(index, value)`（提供 `float` / `uint8_t` / `uint16_t` / `uint32_t` 重载，避免隐式类型转换写错线格式）或 `writeMode()` 由宿主显式写入。选择控制器模式不会自动修改电机模式。两个通用控制器即使使用 `InternalMIT`，也只走外部 PID 后调用 `setCurrent()`，不发送 MIT 五元组。
 
 ## 使能与在线检测
 
@@ -60,7 +60,7 @@
 | 0x18 主动上报应答 | 电机 → 主机 | 与类型 2 相同处理 |
 | 3 使能 | 主机 → 电机 | `enable()` |
 | 4 停止 / 清故障 | 主机 → 电机 | `disable()`、`clearFault()` |
-| 18 参数写入 | 主机 → 电机 | 仅用于速度、位置、电流模式的参考与限幅（iq_ref、spd_ref、loc_ref、limit_cur、limit_spd） |
+| 18 单个参数写入 | 主机 → 电机 | `writeParam()`、`writeMode()`，以及速度/位置/电流模式的参考与限幅（iq_ref、spd_ref、loc_ref、limit_cur、limit_spd） |
 | 21 故障反馈 | 电机 → 主机 | `faultCode()`、`warningCode()` |
 
 手册另有 0 获取设备 ID、6 设机械零位、7 改 CAN_ID、17 参数读取、22 数据保存、23 改波特率、24 开关主动上报、25 改协议，驱动均不发送。这些属于电机配置，由灵足上位机完成。

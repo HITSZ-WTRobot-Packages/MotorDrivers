@@ -36,11 +36,12 @@ constexpr uint8_t kMitCmd        = 1;    ///< 运控指令：力矩在 ID bit23~
 constexpr uint8_t kFeedback      = 2;    ///< 反馈：ID bit23~8 携带状态与电机 ID，数据区大端
 constexpr uint8_t kEnable        = 3;    ///< 使能运行
 constexpr uint8_t kStop          = 4;    ///< 停止运行；Byte0 = 1 时清故障
-constexpr uint8_t kParamWrite    = 18;   ///< 参数写入（RAM 生效），仅用于下发参考与限幅，数据区小端
+constexpr uint8_t kParamWrite    = 18;   ///< 单个参数写入（RAM 生效，掉电丢失），数据区小端
 constexpr uint8_t kFaultFeedback = 21;   ///< 故障反馈：Byte0~3 故障码，Byte4~7 告警码
 constexpr uint8_t kActiveReport  = 0x18; ///< 主动上报应答：格式同类型 2
 
-// 驱动指令用到的参数 index（手册“可读写单个参数列表”子集）
+// 驱动指令与模式用到的参数 index（手册“可读写单个参数列表”子集）
+constexpr uint16_t kRunMode  = 0x7005; ///< uint8，运行模式（0:MIT 2:速度 3:电流 5:CSP 位置）
 constexpr uint16_t kIqRef    = 0x7006; ///< float，电流模式 Iq 指令，A
 constexpr uint16_t kSpdRef   = 0x700A; ///< float，速度模式转速指令，rad/s
 constexpr uint16_t kLocRef   = 0x7016; ///< float，位置模式角度指令，rad
@@ -263,7 +264,7 @@ void RobStrideMotor::setCurrent(const float current)
     case Mode::Cur:
     {
         const float iq = std::clamp(sign_ * current, -range_.current_a, range_.current_a);
-        (void)write_param(kIqRef, iq);
+        (void)writeParam(kIqRef, iq);
         break;
     }
     default:
@@ -285,10 +286,10 @@ void RobStrideMotor::setInternalVelocity(const float rpm, const float maxi)
             return;
         const float limit_cur = std::clamp(std::fabs(maxi), 0.0f, range_.current_a);
         // 限幅未受理时不发参考，避免以旧限幅执行新目标。
-        if (!accepted(write_param(kLimitCur, limit_cur)))
+        if (!accepted(writeParam(kLimitCur, limit_cur)))
             return;
     }
-    (void)write_param(kSpdRef, rps);
+    (void)writeParam(kSpdRef, rps);
 }
 
 void RobStrideMotor::setInternalPosition(const float pos, const float maxv)
@@ -297,7 +298,7 @@ void RobStrideMotor::setInternalPosition(const float pos, const float maxv)
         return;
 
     // loc_ref 为 float 弧度，不是类型 1 的 16 位角度字段，因此不套用 ±12.57 rad 窗口。
-    const double pos_rad = to_motor_rad(pos);
+    const float pos_rad = static_cast<float>(to_motor_rad(pos));
     if (!std::isfinite(pos_rad))
         return;
 
@@ -308,10 +309,10 @@ void RobStrideMotor::setInternalPosition(const float pos, const float maxv)
         const float limit_spd = std::clamp(RPM2RPS(std::fabs(maxv)) * cfg_.reduction_rate, 0.0f,
                                            range_.spd_ref_rad_s);
         // 限幅未受理时不发参考，避免以旧限幅执行新目标。
-        if (!accepted(write_param(kLimitSpd, limit_spd)))
+        if (!accepted(writeParam(kLimitSpd, limit_spd)))
             return;
     }
-    (void)write_param(kLocRef, pos_rad);
+    (void)writeParam(kLocRef, pos_rad);
 }
 
 /**
@@ -394,6 +395,35 @@ bsp::can::SendResult RobStrideMotor::clearFault() const
     return send(make_id(kStop, cfg_.master_id, cfg_.motor_id), data);
 }
 
+bsp::can::SendResult RobStrideMotor::writeMode() const
+{
+    return writeParam(kRunMode, static_cast<uint8_t>(cfg_.mode));
+}
+
+bsp::can::SendResult RobStrideMotor::writeParam(const uint16_t index, const float value) const
+{
+    // 发送边界护栏：NaN / Inf 参数不上总线。
+    if (!std::isfinite(value))
+        return bsp::can::SendResult::InvalidFrame;
+
+    return write_raw_param(index, std::bit_cast<uint32_t>(value));
+}
+
+bsp::can::SendResult RobStrideMotor::writeParam(const uint16_t index, const uint8_t value) const
+{
+    return write_raw_param(index, value);
+}
+
+bsp::can::SendResult RobStrideMotor::writeParam(const uint16_t index, const uint16_t value) const
+{
+    return write_raw_param(index, value);
+}
+
+bsp::can::SendResult RobStrideMotor::writeParam(const uint16_t index, const uint32_t value) const
+{
+    return write_raw_param(index, value);
+}
+
 bsp::can::SendResult RobStrideMotor::send(const uint32_t id, const uint8_t (&data)[8]) const
 {
     const bsp::can::FrameHeader header{
@@ -407,14 +437,10 @@ bsp::can::SendResult RobStrideMotor::send(const uint32_t id, const uint8_t (&dat
     return cfg_.can.send({ header, data });
 }
 
-bsp::can::SendResult RobStrideMotor::write_param(const uint16_t index, const float value) const
+bsp::can::SendResult RobStrideMotor::write_raw_param(const uint16_t index,
+                                                     const uint32_t raw) const
 {
-    // 发送边界护栏：NaN / Inf 参数不上总线。
-    if (!std::isfinite(value))
-        return bsp::can::SendResult::InvalidFrame;
-
-    // Byte0~1 index 小端，Byte2~3 为 0，Byte4~7 为 IEEE-754 单精度小端。
-    const auto    raw     = std::bit_cast<uint32_t>(value);
+    // Byte0~1 index 小端，Byte2~3 为 0，Byte4~7 为小端数据（短整型高位自动补 0）。
     const uint8_t data[8] = { static_cast<uint8_t>(index),     static_cast<uint8_t>(index >> 8),
                               0,
                               0,

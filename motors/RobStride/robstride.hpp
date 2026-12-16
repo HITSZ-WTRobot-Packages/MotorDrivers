@@ -32,8 +32,9 @@ namespace motors
  * 协议角度 / 速度 / 力矩均为电机输出轴口径，电机内部减速已含在反馈中；`reduction_rate`
  * 只用于电机之外再接的减速机构。
  *
- * 本驱动只负责驱动电机，不读写电机配置：运行模式 run_mode、CAN 速率、CAN 超时、主动上报
- * 等都由灵足上位机配置。
+ * 电机持久配置（CAN 速率、CAN_ID、主动上报、机械零位等）由灵足上位机完成；RAM 运行参数
+ * （如 `run_mode`、`limit_cur`、`limit_spd` 等，通信类型 18，掉电丢失）可通过 `writeParam()` /
+ * `writeMode()` 由宿主显式写入。
  * 使能、失能、清故障由宿主显式调用。
  *
  * 接收的电机应答有三种：类型 2 反馈、类型 24 主动上报（应答类型 0x18，格式同类型 2）、
@@ -60,8 +61,8 @@ public:
     /**
      * @brief 电机运行模式
      *
-     * 这里不是 MCU 侧控制器模式，而是电机 run_mode 当前的取值，须由灵足上位机配置成一致，
-     * 驱动不会写入。
+     * 这里不是 MCU 侧控制器模式，而是电机 run_mode 的取值；非 MIT 模式上电后须与电机
+     * 实际 run_mode 一致，可在使能前由宿主调用 `writeMode()` 写入（RAM 生效，掉电丢失）。
      */
     enum class Mode : uint8_t
     {
@@ -133,7 +134,7 @@ public:
         uint8_t        master_id; ///< 主机 CAN_ID（请求帧 bit15~8、反馈帧 bit7~0）
         uint8_t        motor_id;  ///< 电机 CAN_ID（请求帧 bit7~0、反馈帧 bit15~8）
         Type           type;      ///< 电机型号
-        Mode           mode;      ///< 运行模式，须与上位机配置的 run_mode 一致
+        Mode           mode;      ///< 运行模式，须与电机 run_mode 一致（可调用 writeMode() 写入）
 
         float default_angle_zero = 0; ///< 默认零点，理解为零点时电机反馈的展开角度，单位 deg
 
@@ -296,6 +297,52 @@ public:
     [[nodiscard]] bsp::can::SendResult clearFault() const;
 
     /**
+     * @brief 将配置中的 `Config::mode` 写入电机 `run_mode`（index 0x7005，通信类型 18）
+     *
+     * RAM 生效、掉电丢失；按手册要求应在失能态（Reset）且使能之前调用。
+     * @return 帧受理结果；受理不等于总线发送成功
+     */
+    [[nodiscard]] bsp::can::SendResult writeMode() const;
+
+    /**
+     * @brief 写入单个 float 参数（通信类型 18，RAM 生效，掉电丢失）
+     *
+     * Byte0~1 为参数 index 小端，Byte2~3 为 0，Byte4~7 为 IEEE-754 单精度浮点小端。
+     * value 非有限（NaN / Inf）时不发送，返回 `SendResult::InvalidFrame`。
+     * @param index 参数 index（见手册“可读写单个参数列表”）
+     * @param value 参数值
+     * @return 帧受理结果；受理不等于总线发送成功，也不代表电机已接受该参数
+     */
+    [[nodiscard]] bsp::can::SendResult writeParam(uint16_t index, float value) const;
+    /**
+     * @brief 写入单个 uint8_t 参数（通信类型 18，RAM 生效，掉电丢失）
+     *
+     * Byte4 放 1 字节参数值，Byte5~7 置 0（如 `run_mode` 0x7005）。
+     * @param index 参数 index
+     * @param value 参数值
+     * @return 帧受理结果；受理不等于总线发送成功
+     */
+    [[nodiscard]] bsp::can::SendResult writeParam(uint16_t index, uint8_t value) const;
+    /**
+     * @brief 写入单个 uint16_t 参数（通信类型 18，RAM 生效，掉电丢失）
+     *
+     * Byte4~5 为小端参数值，Byte6~7 置 0。
+     * @param index 参数 index
+     * @param value 参数值
+     * @return 帧受理结果；受理不等于总线发送成功
+     */
+    [[nodiscard]] bsp::can::SendResult writeParam(uint16_t index, uint16_t value) const;
+    /**
+     * @brief 写入单个 uint32_t 参数（通信类型 18，RAM 生效，掉电丢失）
+     *
+     * Byte4~7 为小端参数值。
+     * @param index 参数 index
+     * @param value 参数值
+     * @return 帧受理结果；受理不等于总线发送成功
+     */
+    [[nodiscard]] bsp::can::SendResult writeParam(uint16_t index, uint32_t value) const;
+
+    /**
      * @brief 最近一次反馈的驱动器模式状态
      */
     [[nodiscard]] State state() const { return feedback_.state; }
@@ -390,12 +437,9 @@ private:
      */
     [[nodiscard]] bsp::can::SendResult send(uint32_t id, const uint8_t (&data)[8]) const;
     /**
-     * @brief 下发速度 / 位置 / 电流模式的参考或限幅（通信类型 18，RAM 生效）
-     *
-     * 只用于 iq_ref、spd_ref、loc_ref、limit_cur、limit_spd 等驱动指令，不用于修改电机配置。
-     * value 非有限（NaN / Inf）时不发送，返回 `SendResult::InvalidFrame`。
+     * @brief 打包并发送单个参数写入帧（通信类型 18，Byte4~7 为小端原始 32 位数据）
      */
-    [[nodiscard]] bsp::can::SendResult write_param(uint16_t index, float value) const;
+    [[nodiscard]] bsp::can::SendResult write_raw_param(uint16_t index, uint32_t raw) const;
 };
 
 } // namespace motors
