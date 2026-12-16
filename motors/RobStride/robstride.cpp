@@ -1,14 +1,16 @@
 /**
  * @file    robstride.cpp
- * @date    2026-12-15
- * @brief   灵足 RobStride 关节电机驱动实现
+ * @date    2026-12-16
+ * @brief   灵足 RobStride CAN FD 关节电机驱动实现
  *
  * 这里实现了：
- * - 类型 2 反馈、类型 17 参数应答、类型 21 故障反馈的接收过滤与解码（成员回调，由
+ * - 类型 2 反馈、0x18 主动上报、类型 21 故障反馈的接收过滤与解码（成员回调，由
  *   `bsp::can::Can` 广播）
  * - 反馈数据到输出轴物理量的换算、圈数展开与软件归零
  * - MIT / 位置(CSP) / 速度 / 电流四种模式的指令打包
- * - 使能、失能、清故障与运行模式写入
+ * - 使能、失能与清故障
+ *
+ * 协议依据 RS03 / RS05 / RS06 CANFD 使用说明书（260826）第 4 章。
  */
 #include "robstride.hpp"
 
@@ -27,33 +29,26 @@ namespace motors
 namespace
 {
 // 通信类型（扩展帧 ID bit28~24）。手册另有 0 获取设备 ID、6 设机械零位、7 改 CAN_ID、
-// 22 数据保存、23 改波特率、24 主动上报、25 改协议，本驱动不使用。
-constexpr uint8_t kMitCmd        = 1;  ///< 运控指令：力矩在 ID bit23~8，数据区大端
-constexpr uint8_t kFeedback      = 2;  ///< 反馈：ID bit23~8 携带状态与电机 ID，数据区大端
-constexpr uint8_t kEnable        = 3;  ///< 使能运行
-constexpr uint8_t kStop          = 4;  ///< 停止运行；Byte0 = 1 时清故障
-constexpr uint8_t kParamRead     = 17; ///< 单个参数读取；应答 ID bit23~16 为读取结果，数据区小端
-constexpr uint8_t kParamWrite    = 18; ///< 单个参数写入（掉电丢失），数据区小端
-constexpr uint8_t kFaultFeedback = 21; ///< 故障反馈：Byte0~3 故障码，Byte4~7 告警码
+// 17 参数读取、22 数据保存、23 改波特率、24 开关主动上报、25 改协议，本驱动不发送；
+// 电机配置由灵足上位机负责。
+constexpr uint8_t kMitCmd        = 1;    ///< 运控指令：力矩在 ID bit23~8，数据区大端
+constexpr uint8_t kFeedback      = 2;    ///< 反馈：ID bit23~8 携带状态与电机 ID，数据区大端
+constexpr uint8_t kEnable        = 3;    ///< 使能运行
+constexpr uint8_t kStop          = 4;    ///< 停止运行；Byte0 = 1 时清故障
+constexpr uint8_t kParamWrite    = 18;   ///< 参数写入（RAM 生效），仅用于下发参考与限幅，数据区小端
+constexpr uint8_t kFaultFeedback = 21;   ///< 故障反馈：Byte0~3 故障码，Byte4~7 告警码
+constexpr uint8_t kActiveReport  = 0x18; ///< 主动上报应答：格式同类型 2
 
-/// 小端读取 4 字节（类型 17/18 数据区为小端；类型 21 手册未写，按小端处理）
-constexpr uint32_t read_u32_le(const uint8_t* p)
-{
-    return static_cast<uint32_t>(p[0]) | static_cast<uint32_t>(p[1]) << 8 |
-           static_cast<uint32_t>(p[2]) << 16 | static_cast<uint32_t>(p[3]) << 24;
-}
-
-// 参数 index（手册 4.1.12 子集）
-constexpr uint16_t kRunMode  = 0x7005; ///< uint8，运行模式
+// 驱动指令用到的参数 index（手册“可读写单个参数列表”子集）
 constexpr uint16_t kIqRef    = 0x7006; ///< float，电流模式 Iq 指令，A
 constexpr uint16_t kSpdRef   = 0x700A; ///< float，速度模式转速指令，rad/s
 constexpr uint16_t kLocRef   = 0x7016; ///< float，位置模式角度指令，rad
-constexpr uint16_t kLimitSpd = 0x7017; ///< float，位置模式速度限制，rad/s
+constexpr uint16_t kLimitSpd = 0x7017; ///< float，位置模式（CSP）速度限制，rad/s
 constexpr uint16_t kLimitCur = 0x7018; ///< float，速度 / 位置模式电流限制，A
 
-/// 各型号共用的角度编码窗口 ±4π rad；类型 2 反馈在此窗口内周期回绕（手册 4.2.3）。
-constexpr float kPosMaxRad = 4.0f * 3.14159265358979323846f;
-/// 窗口半跨度 720°，全跨度 1440°
+/// 各型号共用的角度编码窗口 ±12.57 rad（手册 P_MIN / P_MAX）；类型 2 反馈在此窗口内周期回绕。
+constexpr float kPosMaxRad = 12.57f;
+/// 窗口半跨度（deg）
 constexpr float kHalfSpanDeg = RAD2DEG(kPosMaxRad);
 
 /// 组装 29 位扩展帧 ID：类型 | 数据区 2 | 目标地址
@@ -75,6 +70,13 @@ constexpr float uint_to_float(const uint16_t code, const float min, const float 
     return min + static_cast<float>(code) / 65535.0f * (max - min);
 }
 
+/// 小端读取 4 字节（类型 21 手册未写字节序，按与类型 18 一致的小端处理）
+constexpr uint32_t read_u32_le(const uint8_t* p)
+{
+    return static_cast<uint32_t>(p[0]) | static_cast<uint32_t>(p[1]) << 8 |
+           static_cast<uint32_t>(p[2]) << 16 | static_cast<uint32_t>(p[3]) << 24;
+}
+
 /// 帧受理：写入硬件或软件队列即视为受理，均不保证总线物理发送成功
 constexpr bool accepted(const bsp::can::SendResult r)
 {
@@ -85,11 +87,11 @@ constexpr bool accepted(const bsp::can::SendResult r)
 
 const RobStrideMotor::Range& RobStrideMotor::range_of(const Type type)
 {
-    // RS03 沿用 product_manual_robStride03 §4.2.5；RS05/06 采用厂商 CAN2.0 User Manual
-    // 260713 §4.1、§4.3（1 为 PP，5 为 CSP）。RS06 电流按型号手册 0x7006/0x7018 的 57 A。
-    static constexpr Range RS03{ 20.0f, 60.0f, 5000.0f, 100.0f, 43.0f, 1 };
-    static constexpr Range RS05{ 50.0f, 5.5f, 500.0f, 5.0f, 11.0f, 5 };
-    static constexpr Range RS06{ 50.0f, 36.0f, 5000.0f, 100.0f, 57.0f, 5 };
+    // 按各型号 CANFD 使用说明书（260826）的类型 1/2 编码量程与参数表：
+    //              速度编码 spd_ref  力矩   Kp      Kd     电流
+    static constexpr Range RS03{ 20.0f, 20.0f, 60.0f, 5000.0f, 100.0f, 43.0f };
+    static constexpr Range RS05{ 50.0f, 33.0f, 5.5f, 500.0f, 5.0f, 16.0f };
+    static constexpr Range RS06{ 50.0f, 50.0f, 36.0f, 5000.0f, 100.0f, 57.0f };
 
     switch (type)
     {
@@ -108,6 +110,10 @@ const RobStrideMotor::Range& RobStrideMotor::range_of(const Type type)
 RobStrideMotor::RobStrideMotor(const Config& cfg) :
     cfg_(cfg), range_(range_of(cfg.type)), sign_(cfg.reverse ? -1.0f : 1.0f)
 {
+    // 只支持 CAN FD 固件的电机，要求 can_driver2 的 FDCAN 后端。
+    if (!bsp::can::Can::SupportsFD)
+        Error_Handler();
+
     // 非法减速比回退为 1，后续收发统一使用规范化后的值。
     if (!(cfg_.reduction_rate > 0))
         cfg_.reduction_rate = 1.0f;
@@ -124,9 +130,9 @@ void RobStrideMotor::on_can(const bsp::can::FrameView& frame) noexcept
 {
     const auto& header = frame.header;
 
-    // 应答均为 Classic 扩展数据帧；硬件过滤器不比较 RTR 与长度，在此严格验帧。
+    // 应答为扩展数据帧、8 字节负载；硬件过滤器不比较 RTR 与长度，在此严格验帧。
+    // 帧格式（FD / Classic）不作要求：数据内容相同，放宽接收不影响解析。
     if (header.id_type != bsp::can::IdType::Extended ||
-        header.format != bsp::can::FrameFormat::Classic ||
         header.type != bsp::can::FrameType::Data || frame.data.size() != 8)
         return;
 
@@ -139,11 +145,9 @@ void RobStrideMotor::on_can(const bsp::can::FrameView& frame) noexcept
     switch (header.id >> 24)
     {
     case kFeedback:
+    case kActiveReport:
         decode(data, static_cast<uint8_t>((header.id >> 16) & 0x3FU),
                static_cast<State>((header.id >> 22) & 0x03U));
-        break;
-    case kParamRead:
-        on_param_reply(header.id, data);
         break;
     case kFaultFeedback:
         on_fault_feedback(data);
@@ -153,63 +157,12 @@ void RobStrideMotor::on_can(const bsp::can::FrameView& frame) noexcept
     }
 }
 
-void RobStrideMotor::on_param_reply(const uint32_t id, const uint8_t data[8]) noexcept
-{
-    watchdog_.feed();
-
-    // Byte0~1 为 index（小端），Byte4~7 为参数值（小端，1 字节参数在 Byte4）。
-    const auto index = static_cast<uint16_t>(data[0] | data[1] << 8);
-    const bool ok    = ((id >> 16) & 0xFFU) == 0x00U;
-    // 15 位序号，0 保留为“尚未收到应答”，回绕时跳过。
-    auto seq = static_cast<uint16_t>(((param_tag_.load(std::memory_order_relaxed) >> 17) + 1) & 0x7FFFU);
-    if (seq == 0)
-        seq = 1;
-
-    // 先写 value 再写 tag；ISR 不会被任务打断，读者靠前后两次 tag 一致判断未被撕裂。
-    param_value_.store(read_u32_le(data + 4), std::memory_order_relaxed);
-    param_tag_.store(static_cast<uint32_t>(seq) << 17 | static_cast<uint32_t>(ok) << 16 | index,
-                     std::memory_order_release);
-}
-
 void RobStrideMotor::on_fault_feedback(const uint8_t data[8]) noexcept
 {
     watchdog_.feed();
 
     fault_code_   = read_u32_le(data);
     warning_code_ = read_u32_le(data + 4);
-}
-
-std::optional<RobStrideMotor::ParamReply> RobStrideMotor::paramReply() const
-{
-    // CAN ISR 可能在两次读取之间写入新应答，此时 tag 改变，重读即可；单核上必然收敛。
-    for (;;)
-    {
-        const uint32_t tag   = param_tag_.load(std::memory_order_acquire);
-        const uint32_t value = param_value_.load(std::memory_order_relaxed);
-        if (param_tag_.load(std::memory_order_acquire) != tag)
-            continue;
-        const auto seq = static_cast<uint16_t>(tag >> 17);
-        if (seq == 0)
-            return std::nullopt; // 尚未收到任何应答
-        return ParamReply{ .index = static_cast<uint16_t>(tag),
-                           .ok    = ((tag >> 16) & 1U) != 0,
-                           .raw   = value,
-                           .seq   = seq };
-    }
-}
-
-float RobStrideMotor::ParamReply::asFloat() const
-{
-    return std::bit_cast<float>(raw);
-}
-
-bsp::can::SendResult RobStrideMotor::readParam(const uint16_t index) const
-{
-    // Byte0~1 index 小端，其余为 0。
-    const uint8_t data[8] = {
-        static_cast<uint8_t>(index), static_cast<uint8_t>(index >> 8), 0, 0, 0, 0, 0, 0
-    };
-    return send(make_id(kParamRead, cfg_.master_id, cfg_.motor_id), data);
 }
 
 float RobStrideMotor::unwrapped_angle() const
@@ -252,7 +205,7 @@ void RobStrideMotor::decode(const uint8_t data[8], const uint8_t fault_bits, con
     const float vel_rpm   = RPS2RPM(feedback_vel);
 
     // --- handle angle wrapping ---
-    // 类型 2 角度在 ±720° 窗口内周期回绕，这里通过跨边界检测累计圈数。
+    // 类型 2 角度在 ±12.57 rad 窗口内周期回绕，这里通过跨边界检测累计圈数。
     const float angle_delta = angle_deg - feedback_.angle;
 
     if (angle_delta < -kHalfSpanDeg)
@@ -313,7 +266,7 @@ void RobStrideMotor::setInternalVelocity(const float rpm, const float maxi)
         return;
 
     const float rps = std::clamp(sign_ * RPM2RPS(rpm) * cfg_.reduction_rate,
-                                 -range_.velocity_rad_s, range_.velocity_rad_s);
+                                 -range_.spd_ref_rad_s, range_.spd_ref_rad_s);
 
     if (maxi != kNoLimit)
     {
@@ -332,7 +285,7 @@ void RobStrideMotor::setInternalPosition(const float pos, const float maxv)
     if (cfg_.mode != Mode::Pos)
         return;
 
-    // loc_ref 为 float 弧度，不是类型 1 的 16 位角度字段，因此不套用 ±4π 窗口。
+    // loc_ref 为 float 弧度，不是类型 1 的 16 位角度字段，因此不套用 ±12.57 rad 窗口。
     const float pos_rad = to_motor_rad(pos);
     if (!std::isfinite(pos_rad))
         return;
@@ -342,7 +295,7 @@ void RobStrideMotor::setInternalPosition(const float pos, const float maxv)
         if (!std::isfinite(maxv))
             return;
         const float limit_spd = std::clamp(RPM2RPS(std::fabs(maxv)) * cfg_.reduction_rate, 0.0f,
-                                           range_.velocity_rad_s);
+                                           range_.spd_ref_rad_s);
         // 限幅未受理时不发参考，避免以旧限幅执行新目标。
         if (!accepted(write_param(kLimitSpd, limit_spd)))
             return;
@@ -392,10 +345,9 @@ void RobStrideMotor::setInternalMIT(const float t_ff, const float p_ref, const f
 bsp::can::Status RobStrideMotor::CAN_FilterInit(bsp::can::Can& can, const uint32_t filter_index,
                                                 const uint8_t master_id)
 {
-    // 只比较目标地址（bit7~0）= 主机 ID：类型 2、17、21 的编号无法用同一掩码单独选出，
+    // 只比较目标地址（bit7~0）= 主机 ID：类型 2、0x18、21 的编号无法用同一掩码单独选出，
     // 通信类型、电机 ID 与故障 / 状态位均由回调过滤。
-    // can_driver2 的 index 语义随后端而定：bxCAN 为 filter bank 编号，FDCAN 为扩展 ID
-    // 过滤器数组内的 element 下标，两者不可互换。命中帧写入 FIFO0（与 DM 一致）。
+    // index 为 FDCAN 扩展 ID 过滤器数组内的 element 下标。命中帧写入 FIFO0（与 DM 一致）。
     const bsp::can::IdFilter filter{ .index   = filter_index,
                                      .id_type = bsp::can::IdType::Extended,
                                      .mode    = bsp::can::FilterMode::Mask,
@@ -407,7 +359,7 @@ bsp::can::Status RobStrideMotor::CAN_FilterInit(bsp::can::Can& can, const uint32
 
 bsp::can::SendResult RobStrideMotor::enable() const
 {
-    // ID bit15~8 保留主机 CAN_ID（手册样例代码误清零，以 4.1 表为准）；数据区全 0。
+    // ID bit15~8 为主机 CAN_ID；数据区全 0。
     constexpr uint8_t data[8] = {};
     return send(make_id(kEnable, cfg_.master_id, cfg_.motor_id), data);
 }
@@ -424,18 +376,13 @@ bsp::can::SendResult RobStrideMotor::clearFault() const
     return send(make_id(kStop, cfg_.master_id, cfg_.motor_id), data);
 }
 
-bsp::can::SendResult RobStrideMotor::writeMode() const
-{
-    const auto value = cfg_.mode == Mode::Pos ? range_.csp_mode : static_cast<uint8_t>(cfg_.mode);
-    return write_param(kRunMode, value);
-}
-
 bsp::can::SendResult RobStrideMotor::send(const uint32_t id, const uint8_t (&data)[8]) const
 {
-    const bsp::can::FrameHeader header{ .id      = id,
-                                        .id_type = bsp::can::IdType::Extended,
-                                        .format  = bsp::can::FrameFormat::Classic,
-                                        .type    = bsp::can::FrameType::Data };
+    const bsp::can::FrameHeader header{ .id              = id,
+                                        .id_type         = bsp::can::IdType::Extended,
+                                        .format          = bsp::can::FrameFormat::Fd,
+                                        .type            = bsp::can::FrameType::Data,
+                                        .bit_rate_switch = cfg_.bit_rate_switch };
     return cfg_.can.send({ header, data });
 }
 
@@ -448,15 +395,6 @@ bsp::can::SendResult RobStrideMotor::write_param(const uint16_t index, const flo
                               0,
                               static_cast<uint8_t>(raw),       static_cast<uint8_t>(raw >> 8),
                               static_cast<uint8_t>(raw >> 16), static_cast<uint8_t>(raw >> 24) };
-    return send(make_id(kParamWrite, cfg_.master_id, cfg_.motor_id), data);
-}
-
-bsp::can::SendResult RobStrideMotor::write_param(const uint16_t index, const uint8_t value) const
-{
-    // 1 字节参数放在 Byte4。
-    const uint8_t data[8] = {
-        static_cast<uint8_t>(index), static_cast<uint8_t>(index >> 8), 0, 0, value, 0, 0, 0
-    };
     return send(make_id(kParamWrite, cfg_.master_id, cfg_.motor_id), data);
 }
 

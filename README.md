@@ -17,7 +17,7 @@
 | `MotorDrivers::DJI` | [motors/DJI](motors/DJI/README.md) | M3508_C620、M2006_C610；聚合电流发送 |
 | `MotorDrivers::DM` | [motors/DM](motors/DM/README.md) | J4310_2EC、J10010L_2EC、S3519、S2325_1EC、J4340_2EC、J8009P_2EC |
 | `MotorDrivers::MIMotor` | [motors/MI](motors/MI/README.md) | CyberGear MIT 运控、零位和参数访问 |
-| `MotorDrivers::RobStride` | [motors/RobStride](motors/RobStride/README.md) | 灵足 RS03、RS05、RS06；MIT、位置（CSP）、速度、电流模式 |
+| `MotorDrivers::RobStride` | [motors/RobStride](motors/RobStride/README.md) | 灵足 RS03、RS05、RS06（仅 CAN FD 固件）；MIT、位置（CSP）、速度、电流模式 |
 | `MotorDrivers::VESC` | [motors/VESC](motors/VESC/README.md) | 电流、内部速度与状态反馈 |
 
 [controllers 综述](controllers/README.md) 说明控制路径的选择；具体符号与实现说明以包内源码的 Doxygen 为准，不在根目录维护另一套 API 手册。
