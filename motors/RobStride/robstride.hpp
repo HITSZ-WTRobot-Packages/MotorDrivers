@@ -17,10 +17,11 @@ namespace motors
 /**
  * @brief 灵足（RobStride）CAN FD 关节电机驱动对象
  *
- * 只支持 CAN FD 固件的灵足电机，依据 RS03 / RS05 / RS06 CANFD 使用说明书（260826）。
- * 帧为 CAN FD 扩展帧（29 位 ID），8 字节数据区；扩展 ID 布局为
- * bit28~24 通信类型 | bit23~8 数据区 2 | bit7~0 目标地址。要求 can_driver2 的 FDCAN 后端，
- * 在 bxCAN 后端上构造会触发 `Error_Handler()`。
+ * 只支持 CAN FD 固件协议的灵足电机，依据 RS03 / RS05 / RS06 CANFD 使用说明书（260826）。
+ * 帧为扩展帧（29 位 ID），8 字节数据区；扩展 ID 布局为
+ * bit28~24 通信类型 | bit23~8 数据区 2 | bit7~0 目标地址。发送帧格式由 `Config::can_fd_brs`
+ * 选择（Classic CAN 或 CAN FD + BRS）；仅当开启 `can_fd_brs` 而后端不支持 FD 时构造触发
+ * `Error_Handler()`。
  *
  * 驱动支持四种电机运行模式：
  * - MIT（运控模式，通信类型 1 五元组）
@@ -128,7 +129,7 @@ public:
      */
     struct Config
     {
-        bsp::can::Can& can;       ///< 所在 CAN 总线（借用，须比本对象长寿，须为 FDCAN 后端）
+        bsp::can::Can& can;       ///< 所在 CAN 总线（借用，须比本对象长寿；开启 can_fd_brs 时须为 FDCAN 后端）
         uint8_t        master_id; ///< 主机 CAN_ID（请求帧 bit15~8、反馈帧 bit7~0）
         uint8_t        motor_id;  ///< 电机 CAN_ID（请求帧 bit7~0、反馈帧 bit15~8）
         Type           type;      ///< 电机型号
@@ -140,7 +141,7 @@ public:
         bool  reverse        = false; ///< 是否反转输出方向
         float reduction_rate = 1.0f;  ///< 外接减速比（不含电机内置减速）；非有限、非正或
                                       ///< 倒数溢出时按 1.0 处理
-        bool  bit_rate_switch = true; ///< 发送帧是否开启 BRS，须与电机及宿主 FDCAN 数据段配置一致
+        bool  can_fd_brs     = false; ///< true：CAN FD + BRS；false：Classic CAN，须匹配电机通信配置
     };
 
     explicit RobStrideMotor(const Config& cfg);
@@ -270,7 +271,7 @@ public:
      * 掩码，由回调再严格匹配。
      *
      * @param can 目标总线（须在 `Can::start()` 之前调用）
-     * @param filter_index FDCAN 扩展过滤器数组内的 element 下标
+     * @param filter_index 过滤器索引（bxCAN 为 filter bank，FDCAN 为扩展过滤器 element 下标）
      * @param master_id 该总线上灵足电机使用的主机 CAN_ID
      * @return can_driver2 状态码；调用方需自行检查
      */
@@ -385,7 +386,7 @@ private:
     [[nodiscard]] double to_motor_rad(float deg) const;
 
     /**
-     * @brief 发送一帧 CAN FD 扩展数据帧（BRS 由配置决定）
+     * @brief 发送一帧扩展数据帧（帧格式与 BRS 由 `Config::can_fd_brs` 决定）
      */
     [[nodiscard]] bsp::can::SendResult send(uint32_t id, const uint8_t (&data)[8]) const;
     /**

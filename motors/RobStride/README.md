@@ -46,9 +46,9 @@
 
 使能后，速度、位置、电流模式会沿用电机 RAM 中上一次的参考值；宿主应在使能前确认参考值安全。
 
-## CAN FD 帧格式
+## CAN 帧格式
 
-CAN FD 扩展帧（29 位 ID）、8 字节数据区。扩展 ID 为 `bit28~24 通信类型 | bit23~8 数据区 2 | bit7~0 目标地址`：
+扩展帧（29 位 ID）、8 字节数据区。扩展 ID 为 `bit28~24 通信类型 | bit23~8 数据区 2 | bit7~0 目标地址`：
 
 - 请求帧：bit15~8 为 `master_id`，bit7~0 为 `motor_id`；运控帧的 bit23~8 为力矩编码。
 - 电机发给主机的帧：bit15~8 为 `motor_id`，bit7~0 为 `master_id`。类型 2 的 bit23~22 为模式状态、bit21~16 为故障摘要位。
@@ -67,15 +67,18 @@ CAN FD 扩展帧（29 位 ID）、8 字节数据区。扩展 ID 为 `bit28~24 �
 
 类型 1/2 数据区为大端，类型 18 为小端；类型 21 手册未写字节序，驱动按小端解析，**未经实板确认**。接收回调只消费扩展数据帧、8 字节负载、`motor_id` 与 `master_id` 都与配置一致，且通信类型为 2、0x18、21 的帧；帧格式（FD / Classic）不作要求。
 
-### 速率与 BRS
+### 帧格式与速率（`can_fd_brs`）
 
-手册说明了“CANFD 通信，类型 23 可改为 1 / 2 / 3 / 4 / 5 M，。驱动只决定发送帧的 BRS 位（`Config::bit_rate_switch`，默认 `true`，即数据段切换到更高速率）；仲裁段、数据段的位时序由宿主在 CubeMX 中配置 FDCAN，必须与电机实际速率一致。上板前请用上位机或示波器确认电机的实际帧格式，再确定 BRS 与位时序。
+与 `DMMotor` 一致，`Config::can_fd_brs` 按电机实际通信配置选择发送帧格式：
 
-构造时若 can_driver2 不是 FDCAN 后端（`Can::SupportsFD == false`），会触发 `Error_Handler()`。
+- `false`（默认）：Classic CAN 扩展数据帧，BRS 关闭，可用于 bxCAN 与 FDCAN 后端。
+- `true`：CAN FD 扩展数据帧，BRS 开启（数据段切换到更高速率）。
+
+手册说明了“CANFD 通信，类型 23 可改为 1 / 2 / 3 / 4 / 5 M”。开启 `can_fd_brs` 后要求 FDCAN 后端，以及宿主在 CubeMX 中配置 HAL1 的 FD+BRS 模式和与电机一致的仲裁段、数据段位时序；在 bxCAN 后端（`Can::SupportsFD == false`）开启 `can_fd_brs` 会在构造时触发 `Error_Handler()`，不会尝试发送 FD 帧。接收回调不限制帧格式（Classic 与 FD 均可解析）。
 
 ### 过滤器
 
-`CAN_FilterInit(can, index, master_id)` 实际配置扩展 ID 掩码过滤器 `id1 = master_id`、`id2 = 0xFF`，把目标地址为该主机 ID 的扩展帧（即类型 2、0x18、21 等电机应答）送入 FIFO0。这些类型的编号无法用一个掩码单独选出，所以通信类型、电机 ID 和逐帧变化的状态位都不参与掩码，由回调过滤。每条总线、每个主机 ID 配置一次即可。必须在总线启动前调用并检查返回的 `bsp::can::Status`；这会实际配置硬件过滤器，不是只校验。`index` 是 FDCAN 扩展过滤器 element 下标。
+`CAN_FilterInit(can, index, master_id)` 实际配置扩展 ID 掩码过滤器 `id1 = master_id`、`id2 = 0xFF`，把目标地址为该主机 ID 的扩展帧（即类型 2、0x18、21 等电机应答）送入 FIFO0。这些类型的编号无法用一个掩码单独选出，所以通信类型、电机 ID 和逐帧变化的状态位都不参与掩码，由回调过滤。每条总线、每个主机 ID 配置一次即可。必须在总线启动前调用并检查返回的 `bsp::can::Status`；这会实际配置硬件过滤器，不是只校验。`index` 是 bxCAN filter bank 或 FDCAN 扩展过滤器 element 下标，不可互换。
 
 同一总线上若还有 MI（同为扩展帧协议）或 VESC，宿主须统筹过滤器资源，并保证各协议的 ID 不冲突。
 

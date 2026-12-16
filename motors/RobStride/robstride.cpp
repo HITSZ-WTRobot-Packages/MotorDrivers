@@ -113,8 +113,8 @@ const RobStrideMotor::Range& RobStrideMotor::range_of(const Type type)
 RobStrideMotor::RobStrideMotor(const Config& cfg) :
     cfg_(cfg), range_(range_of(cfg.type)), sign_(cfg.reverse ? -1.0f : 1.0f)
 {
-    // 只支持 CAN FD 固件的电机，要求 can_driver2 的 FDCAN 后端。
-    if (!bsp::can::Can::SupportsFD)
+    // 开启 CAN FD + BRS 时要求 can_driver2 的 FDCAN 后端；Classic CAN 可用于 bxCAN 与 FDCAN。
+    if (cfg_.can_fd_brs && !bsp::can::Can::SupportsFD)
         Error_Handler();
 
     // 非法减速比（非有限、非正）回退为 1，后续收发统一使用规范化后的值。
@@ -364,7 +364,8 @@ bsp::can::Status RobStrideMotor::CAN_FilterInit(bsp::can::Can& can, const uint32
 {
     // 只比较目标地址（bit7~0）= 主机 ID：类型 2、0x18、21 的编号无法用同一掩码单独选出，
     // 通信类型、电机 ID 与故障 / 状态位均由回调过滤。
-    // index 为 FDCAN 扩展 ID 过滤器数组内的 element 下标。命中帧写入 FIFO0（与 DM 一致）。
+    // index 语义随后端而定：bxCAN 为 filter bank，FDCAN 为扩展 ID 过滤器数组内的 element 下标。
+    // 命中帧写入 FIFO0（与 DM 一致）。
     const bsp::can::IdFilter filter{ .index   = filter_index,
                                      .id_type = bsp::can::IdType::Extended,
                                      .mode    = bsp::can::FilterMode::Mask,
@@ -395,11 +396,14 @@ bsp::can::SendResult RobStrideMotor::clearFault() const
 
 bsp::can::SendResult RobStrideMotor::send(const uint32_t id, const uint8_t (&data)[8]) const
 {
-    const bsp::can::FrameHeader header{ .id              = id,
-                                        .id_type         = bsp::can::IdType::Extended,
-                                        .format          = bsp::can::FrameFormat::Fd,
-                                        .type            = bsp::can::FrameType::Data,
-                                        .bit_rate_switch = cfg_.bit_rate_switch };
+    const bsp::can::FrameHeader header{
+        .id              = id,
+        .id_type         = bsp::can::IdType::Extended,
+        .format          = cfg_.can_fd_brs ? bsp::can::FrameFormat::Fd
+                                           : bsp::can::FrameFormat::Classic,
+        .type            = bsp::can::FrameType::Data,
+        .bit_rate_switch = cfg_.can_fd_brs
+    };
     return cfg_.can.send({ header, data });
 }
 
