@@ -30,7 +30,7 @@
 
 ### 分层与包边界
 
-`core/` 是 `MotorDrivers::Core`，维护能力接口和控制权约定；`controllers/pos_controller/` 与 `controllers/vel_controller/` 分别提供位置、速度控制器，`controllers/_/` 是两者的聚合包。`motors/DJI/`、`motors/DM/`、`motors/MI/`、`motors/VESC/` 分别维护协议驱动。`controllers/` 与 `motors/` 本身不是包。包名、依赖与导航见根 README，各包协议和使用限制留在包 README。
+`core/` 是 `MotorDrivers::Core`，维护能力接口和控制权约定；`controllers/pos_controller/` 与 `controllers/vel_controller/` 分别提供位置、速度控制器，`controllers/_/` 是两者的聚合包。`motors/DJI/`、`motors/DM/`、`motors/MI/`、`motors/RobStride/`、`motors/VESC/` 分别维护协议驱动。`controllers/` 与 `motors/` 本身不是包。包名、依赖与导航见根 README，各包协议和使用限制留在包 README。
 
 ### 物理量与控制边界
 

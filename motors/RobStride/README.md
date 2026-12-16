@@ -1,0 +1,135 @@
+# RobStride 驱动说明
+
+本目录是 `MotorDrivers::RobStride` 包，身份与依赖见 [cpkg.toml](cpkg.toml)，依赖 `MotorDrivers::Core`、`bsp::CANDriver2`、`services::Watchdog`。全仓接入见 [根 README](../../README.md#can-接入方式)，统一能力与控制权见 [Core](../../core/README.md)。具体接口以 [robstride.hpp 的 Doxygen](robstride.hpp) 为准。
+
+本驱动**只支持 CAN FD 固件的灵足电机**，协议依据 RS03 / RS05 / RS06 CANFD 使用说明书（260826）。CAN 2.0 固件的电机不能使用本驱动。
+
+## 当前覆盖
+
+| 型号 | 力矩量程 | 速度编码量程（类型 1/2） | spd_ref / limit_spd 上限 | Kp / Kd 量程 | 电流量程 |
+| --- | --- | --- | --- | --- | --- |
+| `RS03` | ±60 Nm | ±20 rad/s | 20 rad/s | 5000 / 100 | 43 A |
+| `RS05` | ±5.5 Nm | ±50 rad/s | 33 rad/s | 500 / 5 | 16 A |
+| `RS06` | ±36 Nm | ±50 rad/s | 50 rad/s | 5000 / 100 | 57 A |
+
+以上是协议编码满量程和参数表上限，不是持续工作额定值或机构安全限位。角度编码窗口各型号相同，为 ±12.57 rad。RS05 的速度编码量程大于速度参数上限，速度、位置指令按后者限幅。
+
+## 模式与能力的对应关系
+
+`Config::mode` 必须与电机的 run_mode 一致，能力接口随模式变化；模式不符的指令不发送。非 MIT 模式上电后默认处于 MIT 模式（`run_mode` 类型 18 写入掉电丢失），宿主可在失能态调用 `writeMode()` 将 `Config::mode` 写入电机后再使能。
+
+- `Mode::MIT`（运控模式，run_mode 0）
+  - `defaultControlMode() == InternalMIT`
+  - `supportsCurrent() == true`，`setCurrent()` 按力矩（Nm）发送 Kp = Kd = 0 的运控帧
+  - `supportsInternalMIT() == true`
+- `Mode::Pos`（位置模式 CSP，run_mode 5）
+  - `defaultControlMode() == InternalPos`
+  - `internalPositionSupportLevel() == RefAndMaxv`：`maxv` 写入 limit_spd，参考写入 loc_ref
+- `Mode::Vel`（速度模式，run_mode 2）
+  - `defaultControlMode() == InternalVel`
+  - `internalVelocitySupportLevel() == RefAndMaxi`：`maxi` 写入 limit_cur（A），参考写入 spd_ref
+- `Mode::Cur`（电流模式，run_mode 3）
+  - `defaultControlMode() == ExternalPID`
+  - `supportsCurrent() == true`，`setCurrent()` 按 q 轴电流（A）写入 iq_ref
+
+速度、位置指令带限幅参数时，先发限幅帧，受理后才发参考帧；传 `kNoLimit` 则跳过限幅帧，沿用电机当前限幅。
+
+电机持久配置（CAN 速率、CAN_ID、主动上报、机械零位等）仍由灵足上位机完成；RAM 单个参数（通信类型 18，掉电丢失）可通过 `writeParam(index, value)`（提供 `float` / `uint8_t` / `uint16_t` / `uint32_t` 重载，避免隐式类型转换写错线格式）或 `writeMode()` 由宿主显式写入。选择控制器模式不会自动修改电机模式。两个通用控制器即使使用 `InternalMIT`，也只走外部 PID 后调用 `setCurrent()`，不发送 MIT 五元组。
+
+## 使能与在线检测
+
+与 DM 不同，灵足协议没有心跳要求：CAN 超时（参数 `canTimeout` 0x7028）默认为 0，即不启用；设为非零时，超时后电机进入 reset 模式。因此本驱动：
+
+- 不提供 `ping()`，取得或释放控制权时都不发送任何帧；
+- 使能（类型 3）、失能（类型 4）、清故障（类型 4，Byte0 = 1）均由宿主显式调用，返回 `bsp::can::SendResult`；受理不等于电机已经切换状态，实际状态以 `state()` 的反馈为准；
+- 类型 1、3、4、18 请求都应答一帧类型 2 反馈；`isConnected()` 由这些应答、主动上报帧以及类型 21 故障帧喂狗。不发控制指令时若也要保持在线，需用上位机开启主动上报（类型 24，周期由 EPScan_time 决定，默认 10 ms）；驱动不发送类型 24。
+
+使能后，速度、位置、电流模式会沿用电机 RAM 中上一次的参考值；宿主应在使能前确认参考值安全。
+
+## CAN 帧格式
+
+扩展帧（29 位 ID）、8 字节数据区。扩展 ID 为 `bit28~24 通信类型 | bit23~8 数据区 2 | bit7~0 目标地址`：
+
+- 请求帧：bit15~8 为 `master_id`，bit7~0 为 `motor_id`；运控帧的 bit23~8 为力矩编码。
+- 电机发给主机的帧：bit15~8 为 `motor_id`，bit7~0 为 `master_id`。类型 2 的 bit23~22 为模式状态、bit21~16 为故障摘要位。
+
+| 通信类型 | 方向 | 驱动接口 |
+| --- | --- | --- |
+| 1 运控指令 | 主机 → 电机 | `setInternalMIT()`、MIT 模式的 `setCurrent()` |
+| 2 反馈 | 电机 → 主机 | `getAngle()`、`getVelocity()`、`getTorque()`、`temperature()`、`state()`、`faultBits()` |
+| 0x18 主动上报应答 | 电机 → 主机 | 与类型 2 相同处理 |
+| 3 使能 | 主机 → 电机 | `enable()` |
+| 4 停止 / 清故障 | 主机 → 电机 | `disable()`、`clearFault()` |
+| 18 单个参数写入 | 主机 → 电机 | `writeParam()`、`writeMode()`，以及速度/位置/电流模式的参考与限幅（iq_ref、spd_ref、loc_ref、limit_cur、limit_spd） |
+| 21 故障反馈 | 电机 → 主机 | `faultCode()`、`warningCode()` |
+
+手册另有 0 获取设备 ID、6 设机械零位、7 改 CAN_ID、17 参数读取、22 数据保存、23 改波特率、24 开关主动上报、25 改协议，驱动均不发送。这些属于电机配置，由灵足上位机完成。
+
+类型 1/2 数据区为大端，类型 18 为小端；类型 21 手册未写字节序，驱动按小端解析，**未经实板确认**。接收回调只消费扩展数据帧、8 字节负载、`motor_id` 与 `master_id` 都与配置一致，且通信类型为 2、0x18、21 的帧；帧格式（FD / Classic）不作要求。
+
+### 帧格式与速率（`can_fd_brs`）
+
+与 `DMMotor` 一致，`Config::can_fd_brs` 按电机实际通信配置选择发送帧格式：
+
+- `false`（默认）：Classic CAN 扩展数据帧，BRS 关闭，可用于 bxCAN 与 FDCAN 后端。
+- `true`：CAN FD 扩展数据帧，BRS 开启（数据段切换到更高速率）。
+
+手册说明了“CANFD 通信，类型 23 可改为 1 / 2 / 3 / 4 / 5 M”。开启 `can_fd_brs` 后要求 FDCAN 后端，以及宿主在 CubeMX 中配置 HAL1 的 FD+BRS 模式和与电机一致的仲裁段、数据段位时序；在 bxCAN 后端（`Can::SupportsFD == false`）开启 `can_fd_brs` 会在构造时触发 `Error_Handler()`，不会尝试发送 FD 帧。接收回调不限制帧格式（Classic 与 FD 均可解析）。
+
+### 过滤器
+
+`CAN_FilterInit(can, index, master_id)` 实际配置扩展 ID 掩码过滤器 `id1 = master_id`、`id2 = 0xFF`，把目标地址为该主机 ID 的扩展帧（即类型 2、0x18、21 等电机应答）送入 FIFO0。这些类型的编号无法用一个掩码单独选出，所以通信类型、电机 ID 和逐帧变化的状态位都不参与掩码，由回调过滤。每条总线、每个主机 ID 配置一次即可。必须在总线启动前调用并检查返回的 `bsp::can::Status`；这会实际配置硬件过滤器，不是只校验。`index` 是 bxCAN filter bank 或 FDCAN 扩展过滤器 element 下标，不可互换。
+
+同一总线上若还有 MI（同为扩展帧协议）或 VESC，宿主须统筹过滤器资源，并保证各协议的 ID 不冲突。
+
+## 故障信息
+
+驱动保存两类故障信息：
+
+- **类型 2 故障摘要**（`faultBits()`，见 `Fault`）：每帧反馈都会更新，6 位，依次为欠压、三相电流故障、过温、磁编码故障、堵转过载、未标定。
+- **类型 21 完整故障码**（`faultCode()` / `warningCode()`，见 `FaultCode` / `WarningCode`）：只在收到类型 21 帧时更新，保存原始 32 位值。
+
+| 位 | 类型 21 故障码含义 |
+| --- | --- |
+| bit0 | 电机过温，默认 145℃ |
+| bit1 / bit2 / bit3 | 驱动芯片故障 / 欠压 / 过压 |
+| bit4 / bit5 / bit16 | B 相 / C 相 / A 相电流采样过流 |
+| bit7 | 编码器未标定 |
+| bit8 / bit9 | 硬件识别故障 / 位置初始化故障 |
+| bit14 | 堵转过载算法保护 |
+| 告警 bit0 | 过温预警（RS03、RS05 手册写 135℃，RS06 手册写 145℃） |
+
+手册没有说明类型 21 何时发送，也没有说明故障清除后是否会再发全 0 帧，所以 `faultCode()` 只代表最近一次收到的类型 21 帧；判断当前是否仍有故障，应结合 `faultBits()`。`faultCode()` 与 `warningCode()` 分开读取时不保证来自同一帧。
+
+## 单位与零点
+
+对外仍按库统一约定：角度 `deg`、速度 `rpm`、力矩 `Nm`。
+
+- 协议角度、速度、力矩已经是电机输出轴口径，电机内置减速已含在内；`Config::reduction_rate` 只用于电机外再接的减速机构，非正值按 1 处理。
+- `getAngle()`、`getVelocity()` 已折算方向与外接减速比；`getTorque()` 已按方向取符号，但仍是电机输出轴力矩，未乘外接减速比。
+- `setInternalMIT()` 中 `p_ref` 用 `deg`，`v_ref` 用 `deg/s`（MIT 速度项，通常为 `p_ref` 的导数，不是 rpm），`t_ff` 用电机输出轴 `Nm`，`kp`、`kd` 为电机侧协议值。
+
+类型 2 的角度在 ±12.57 rad 窗口内周期回绕（手册 4.2.3“类型 2 变更说明”），驱动按跨边界累计圈数展开成连续角度，要求相邻两帧之间的实际转角小于窗口半跨度（约 720°）。
+
+零点是软件零位，不下发硬件设零（类型 6），也不改写电机内部零位：
+
+- `default_angle_zero` 是零点对应的电机展开角度（deg）；`auto_zero` 为 true 时，收到第 50 帧反馈后把当前角度设为零点。
+- `resetAngle()` 把当前输出角度设为 0。位置模式的 loc_ref 与 MIT 的 `p_ref` 使用同一零点、方向和减速比换算回电机角度。
+- MIT 的 `p_ref` 换算后须落在电机 ±12.57 rad 编码窗口内，软件归零不扩展该窗口；loc_ref 是浮点值，不受此窗口限制，机械工作范围由宿主约束。
+
+### TODO：保存到电机的绝对零点
+
+计划提供一个把当前位置设为电机绝对零点、并掉电保存的接口，目前**未实现**，需要时请用灵足上位机设置机械零位。待确认的问题：
+
+- 类型 6（设机械零位）是否掉电丢失：CAN FD 手册未写明，旧版 CAN 2.0 手册写的是掉电丢失；若需保存，要再发类型 22。
+- 类型 22 会保存电机 RAM 中当前所有可存储参数，不只是零点，需要确认副作用是否可接受，以及是否要先读回参数核对。
+- 手册 4.2.5：CSP 和运控模式下可以标零，PP 模式下标零会被屏蔽；旧版固件标零后期望位置会偏移，电机可能转动。计划只在 `state()` 为 Reset 时发送。
+- 设零后电机反馈角度会跳到 0 附近，驱动的回绕计数与软件零点需要同步处理。
+
+## 输入限幅
+
+与 DM 一致，各指令在 MCU 侧先限幅到型号的协议量程再发送：MIT 五元组按类型 1 编码量程，iq_ref、limit_cur 按电流量程，spd_ref、limit_spd 按速度参数上限。任一输入为 NaN 或 Inf 时整帧不发。限幅只保证编码不溢出，不代表机械或热安全边界。
+
+## 连接检测
+
+和整个库的统一约定一致，连接检测只通过 `Watchdog`：收到本电机的类型 2、0x18 或 21 合法帧后喂狗，`isConnected()` 只读取 `Watchdog` 状态。在线不代表电机已使能或没有故障，需结合 `state()`、`faultBits()` 与 `faultCode()` 判断。
