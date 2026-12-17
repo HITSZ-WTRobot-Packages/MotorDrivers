@@ -17,7 +17,7 @@ namespace motors
 /**
  * @brief 灵足（RobStride）CAN FD 关节电机驱动对象
  *
- * 只支持 CAN FD 固件协议的灵足电机，依据 RS03 / RS05 / RS06 CANFD 使用说明书（260826）。
+ * RS00 支持 CAN 2.0（261023）及 CAN FD（260826），RS03/05/06 按 CAN FD 手册（260826）。
  * 帧为扩展帧（29 位 ID），8 字节数据区；扩展 ID 布局为
  * bit28~24 通信类型 | bit23~8 数据区 2 | bit7~0 目标地址。发送帧格式由 `Config::can_fd_brs`
  * 选择（Classic CAN 或 CAN FD + BRS）；仅当开启 `can_fd_brs` 而后端不支持 FD 时构造触发
@@ -48,13 +48,14 @@ class RobStrideMotor : public IMotor
 {
 public:
     /**
-     * @brief 已封装的灵足 CAN FD 电机型号
+     * @brief 已封装的灵足电机型号
      */
     enum class Type
     {
         RS03, ///< 力矩 ±60 Nm，速度 ±20 rad/s，电流 ±43 A
         RS05, ///< 力矩 ±5.5 Nm，速度编码 ±50 rad/s（指令 ±33 rad/s），电流 ±16 A
         RS06, ///< 力矩 ±36 Nm，速度 ±50 rad/s，电流 ±57 A
+        RS00, ///< 力矩 ±14 Nm，速度 ±33 rad/s，电流参数 ±16 A
 
         MotorTypeCount, ///< 类型计数，占位用
     };
