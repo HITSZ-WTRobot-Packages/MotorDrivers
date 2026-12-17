@@ -11,7 +11,7 @@
  * - MIT / 位置(CSP) / 速度 / 电流四种模式的指令打包
  * - 使能、失能与清故障
  *
- * 协议依据 RS03 / RS05 / RS06 CANFD 使用说明书（260826）第 4 章。
+ * 协议依据 RS00 / RS03 / RS05 / RS06 CANFD 使用说明书（260826）第 4 章。
  */
 #include "robstride.hpp"
 
@@ -93,12 +93,15 @@ const RobStrideMotor::Range& RobStrideMotor::range_of(const Type type)
 {
     // 按各型号 CANFD 使用说明书（260826）的类型 1/2 编码量程与参数表：
     //              速度编码 spd_ref  力矩   Kp      Kd     电流
+    static constexpr Range RS00{ 33.0f, 33.0f, 14.0f, 500.0f, 5.0f, 16.0f };
     static constexpr Range RS03{ 20.0f, 20.0f, 60.0f, 5000.0f, 100.0f, 43.0f };
     static constexpr Range RS05{ 50.0f, 33.0f, 5.5f, 500.0f, 5.0f, 16.0f };
     static constexpr Range RS06{ 50.0f, 50.0f, 36.0f, 5000.0f, 100.0f, 57.0f };
 
     switch (type)
     {
+    case Type::RS00:
+        return RS00;
     case Type::RS03:
         return RS03;
     case Type::RS05:

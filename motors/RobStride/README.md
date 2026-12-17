@@ -2,12 +2,13 @@
 
 本目录是 `MotorDrivers::RobStride` 包，身份与依赖见 [cpkg.toml](cpkg.toml)，依赖 `MotorDrivers::Core`、`bsp::CANDriver2`、`services::Watchdog`。全仓接入见 [根 README](../../README.md#can-接入方式)，统一能力与控制权见 [Core](../../core/README.md)。具体接口以 [robstride.hpp 的 Doxygen](robstride.hpp) 为准。
 
-本驱动**只支持 CAN FD 固件的灵足电机**，协议依据 RS03 / RS05 / RS06 CANFD 使用说明书（260826）。CAN 2.0 固件的电机不能使用本驱动。
+RS00 依据灵足[经典 CAN 2.0 手册（261023）](https://raw.githubusercontent.com/RobStride/Product_Information/main/产品资料/CAN2.0/RS00/RS00使用说明书261023.pdf)与[CAN FD 手册（260826）](https://raw.githubusercontent.com/RobStride/Product_Information/main/产品资料/CANFD/RS00-CANFD/RS00CANFD使用说明书260826.pdf)第 4 章，使用私有协议扩展帧。经典 CAN 选 `can_fd_brs=false`。RS03 / RS05 / RS06 仍仅覆盖 CAN FD 固件（260826）。
 
 ## 当前覆盖
 
 | 型号 | 力矩量程 | 速度编码量程（类型 1/2） | spd_ref / limit_spd 上限 | Kp / Kd 量程 | 电流量程 |
 | --- | --- | --- | --- | --- | --- |
+| `RS00` | ±14 Nm | ±33 rad/s | 33 rad/s | 500 / 5 | 16 A |
 | `RS03` | ±60 Nm | ±20 rad/s | 20 rad/s | 5000 / 100 | 43 A |
 | `RS05` | ±5.5 Nm | ±50 rad/s | 33 rad/s | 500 / 5 | 16 A |
 | `RS06` | ±36 Nm | ±50 rad/s | 50 rad/s | 5000 / 100 | 57 A |
