@@ -9,7 +9,9 @@
 #include "motor_if.hpp"
 #include "watchdog.hpp"
 
+#include <atomic>
 #include <cstdint>
+#include <optional>
 
 namespace motors
 {
@@ -37,8 +39,8 @@ namespace motors
  * `writeMode()` 由宿主显式写入。
  * 使能、失能、清故障由宿主显式调用。
  *
- * 接收的电机应答有三种：类型 2 反馈、类型 24 主动上报（应答类型 0x18，格式同类型 2）、
- * 类型 21 故障反馈。
+ * 接收类型 2 反馈、类型 24 主动上报（0x18，格式同类型 2）、类型 21 故障反馈，
+ * 以及 `readMode()` 请求的类型 17 参数应答。
  *
  * 反馈通过 `bsp::can::Can` 的成员回调接收：构造时即向 `cfg.can` 注册 `on_can`，因此本对象
  * 必须在 `Can::start()` 之前构造，并存活到该总线不再使用（can_driver2 没有注销接口）。
@@ -67,10 +69,11 @@ public:
      */
     enum class Mode : uint8_t
     {
-        MIT = 0, ///< 运控模式（run_mode 0）
-        Pos = 5, ///< 位置模式 CSP（run_mode 5）
-        Vel = 2, ///< 速度模式（run_mode 2）
-        Cur = 3, ///< 电流模式（run_mode 3）
+        MIT   = 0, ///< 运控模式（run_mode 0）
+        PosPP = 1, ///< 插补位置模式 PP，仅供回读识别，驱动未实现 PP 控制
+        Vel   = 2, ///< 速度模式（run_mode 2）
+        Cur   = 3, ///< 电流模式（run_mode 3）
+        Pos   = 5, ///< 位置模式 CSP（run_mode 5）
     };
     /**
      * @brief 驱动器模式状态（反馈帧 ID bit22~23）
@@ -268,7 +271,7 @@ public:
      * @brief 初始化灵足反馈的 CAN 滤波器
      *
      * 配置扩展 ID 掩码 `id1 = master_id`、`id2 = 0xFF`，把目标地址（bit7~0）为该主机 ID 的
-     * 扩展帧送入 FIFO0，即电机发给主机的类型 2 反馈、0x18 主动上报与类型 21 故障反馈。这些
+     * 扩展帧送入 FIFO0，涵盖类型 2 反馈、0x18 主动上报、17 参数应答与 21 故障反馈。这些
      * 类型的编号无法用一个掩码单独选出，因此通信类型、电机 ID 与逐帧变化的状态位都不参与
      * 掩码，由回调再严格匹配。
      *
@@ -304,6 +307,14 @@ public:
      * @return 帧受理结果；受理不等于总线发送成功
      */
     [[nodiscard]] bsp::can::SendResult writeMode() const;
+    /**
+     * @brief 同步读取电机实际 `run_mode`（index 0x7005，通信类型 17），不改变 `Config::mode`
+     *
+     * 发送受理后轮询等待最多 10 ms，须保证 HAL tick 推进、CAN 接收中断可运行。
+     * 不可在 ISR 内调用。同一电机的参数访问须串行，协议无法区分同一参数的迟到应答。
+     * @return 电机返回的模式（含 PP）；已有读取、发送未受理、超时、读取失败或未知模式时为空
+     */
+    [[nodiscard]] std::optional<Mode> readMode();
 
     /**
      * @brief 写入单个 float 参数（通信类型 18，RAM 生效，掉电丢失）
@@ -405,11 +416,17 @@ private:
     uint32_t fault_code_   = 0; ///< 类型 21 故障码，仅 CAN ISR 写
     uint32_t warning_code_ = 0; ///< 类型 21 告警码，仅 CAN ISR 写
 
+    // 单字节同时表示读取进度与结果。ISR 只发布已识别的 run_mode，保留值不会与其冲突。
+    static constexpr uint8_t kModeIdle    = 0xFF;
+    static constexpr uint8_t kModePending = 0xFE;
+    static constexpr uint8_t kModeFailed  = 0xFD;
+    std::atomic<uint8_t> mode_reply_{ kModeIdle };
+
     /**
      * @brief CAN 接收回调，由 `Can` 在 ISR 上下文广播调用
      *
      * 只消费本对象自己的合法应答：扩展数据帧、8 字节负载，电机 ID（bit15~8）与主机 ID
-     * （bit7~0）都与配置一致，且通信类型为 2、0x18 或 21。任一合法应答都喂狗。
+     * （bit7~0）都与配置一致。类型 2、0x18、21 和成功匹配的模式回读喂狗。
      */
     void on_can(const bsp::can::FrameView& frame) noexcept;
     /**

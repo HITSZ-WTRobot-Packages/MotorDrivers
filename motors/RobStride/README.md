@@ -15,9 +15,23 @@ RS00 依据灵足[经典 CAN 2.0 手册（261023）](https://raw.githubuserconte
 
 以上是协议编码满量程和参数表上限，不是持续工作额定值或机构安全限位。角度编码窗口各型号相同，为 ±12.57 rad。RS05 的速度编码量程大于速度参数上限，速度、位置指令按后者限幅。
 
+### 24 V 供电
+
+按上述 RS00 手册及 [RS03](https://raw.githubusercontent.com/RobStride/Product_Information/main/产品资料/CANFD/RS03-CANFD/RS03CANFD使用说明书260826.pdf)、[RS05](https://raw.githubusercontent.com/RobStride/Product_Information/main/产品资料/CANFD/RS05-CANFD/RS05CANFD使用说明书260826.pdf)、[RS06](https://raw.githubusercontent.com/RobStride/Product_Information/main/产品资料/CANFD/RS06-CANFD/RS06CANFD使用说明书260826.pdf) 手册第 1 章，四款额定电压均为 48 V。RS00、RS03 使用范围为 24–60 V，RS05、RS06 为 15–60 V。以电机端实际母线电压为准，尤其要检查加速或多电机同时加载时的压降。
+
+同型号、同固件改用 24 V 时保持上表量程。缩小速度编码量程会让同一 MIT 速度指令对应更大的编码偏移，也会低估反馈速度。供电降低会限制最高转速和高速可用力矩，低速力矩仍取决于能否建立所需相电流及散热条件。宿主应按实测负载限制目标速度、加速度和电流，避免长时间饱和，并检查电源与线束的电流余量。
+
 ## 模式与能力的对应关系
 
-`Config::mode` 必须与电机的 run_mode 一致，能力接口随模式变化；模式不符的指令不发送。非 MIT 模式上电后默认处于 MIT 模式（`run_mode` 类型 18 写入掉电丢失），宿主可在失能态调用 `writeMode()` 将 `Config::mode` 写入电机后再使能。
+能力查询和指令选择依据 `Config::mode`。电机上电默认 MIT，`run_mode` 写入掉电丢失。宿主可在失能态调用 `writeMode()` 写入配置，确认写帧已经处理后再调用 `readMode()` 核对实际模式。普通反馈的 `state()` 只区分复位、标定和运行，无法确认 `run_mode`。
+
+```cpp
+const auto actual = motor.readMode();
+if (!actual || *actual != cfg.mode)
+    return; // 未确认模式，保持失能
+```
+
+`readMode()` 同步等待类型 17 应答，超时为 10 ms。须在 CAN 启动后、HAL tick 与接收中断正常运行时调用，避免在 ISR 或高频控制循环中使用。发送未受理、读取失败、超时、未知模式或同一对象正在读取时返回 `std::nullopt`。回读不修改配置，也不会自动阻止后续指令。`Mode::PosPP`（1）用于识别插补位置模式，驱动仅支持 `Mode::Pos`（5）的 CSP 位置控制。协议没有请求序号，同一电机的参数读写须串行，超时后应避免迟到应答与重试重叠。
 
 - `Mode::MIT`（运控模式，run_mode 0）
   - `defaultControlMode() == InternalMIT`
@@ -43,7 +57,7 @@ RS00 依据灵足[经典 CAN 2.0 手册（261023）](https://raw.githubuserconte
 
 - 不提供 `ping()`，取得或释放控制权时都不发送任何帧；
 - 使能（类型 3）、失能（类型 4）、清故障（类型 4，Byte0 = 1）均由宿主显式调用，返回 `bsp::can::SendResult`；受理不等于电机已经切换状态，实际状态以 `state()` 的反馈为准；
-- 类型 1、3、4、18 请求都应答一帧类型 2 反馈；`isConnected()` 由这些应答、主动上报帧以及类型 21 故障帧喂狗。不发控制指令时若也要保持在线，需用上位机开启主动上报（类型 24，周期由 EPScan_time 决定，默认 10 ms）；驱动不发送类型 24。
+- 类型 1、3、4、18 请求都应答一帧类型 2 反馈。需要空闲时持续更新运动反馈，可用上位机开启主动上报（类型 24，周期由 EPScan_time 决定，默认 10 ms），驱动不发送类型 24。
 
 使能后，速度、位置、电流模式会沿用电机 RAM 中上一次的参考值；宿主应在使能前确认参考值安全。
 
@@ -61,12 +75,13 @@ RS00 依据灵足[经典 CAN 2.0 手册（261023）](https://raw.githubuserconte
 | 0x18 主动上报应答 | 电机 → 主机 | 与类型 2 相同处理 |
 | 3 使能 | 主机 → 电机 | `enable()` |
 | 4 停止 / 清故障 | 主机 → 电机 | `disable()`、`clearFault()` |
+| 17 单个参数读取 | 主机 ↔ 电机 | `readMode()` 读取 `run_mode`（`0x7005`） |
 | 18 单个参数写入 | 主机 → 电机 | `writeParam()`、`writeMode()`，以及速度/位置/电流模式的参考与限幅（iq_ref、spd_ref、loc_ref、limit_cur、limit_spd） |
 | 21 故障反馈 | 电机 → 主机 | `faultCode()`、`warningCode()` |
 
-手册另有 0 获取设备 ID、6 设机械零位、7 改 CAN_ID、17 参数读取、22 数据保存、23 改波特率、24 开关主动上报、25 改协议，驱动均不发送。这些属于电机配置，由灵足上位机完成。
+手册另有 0 获取设备 ID、6 设机械零位、7 改 CAN_ID、22 数据保存、23 改波特率、24 开关主动上报、25 改协议，驱动均不发送。这些属于电机配置，由灵足上位机完成。
 
-类型 1/2 数据区为大端，类型 18 为小端；类型 21 手册未写字节序，驱动按小端解析，**未经实板确认**。接收回调只消费扩展数据帧、8 字节负载、`motor_id` 与 `master_id` 都与配置一致，且通信类型为 2、0x18、21 的帧；帧格式（FD / Classic）不作要求。
+类型 1/2 数据区为大端，类型 17/18 为小端；类型 21 手册未写字节序，驱动按小端解析，**未经实板确认**。接收回调只消费扩展数据帧、8 字节负载、`motor_id` 与 `master_id` 都与配置一致，且通信类型为 2、0x18、17、21 的帧；帧格式（FD / Classic）不作要求。
 
 ### 帧格式与速率（`can_fd_brs`）
 
@@ -79,7 +94,7 @@ RS00 依据灵足[经典 CAN 2.0 手册（261023）](https://raw.githubuserconte
 
 ### 过滤器
 
-`CAN_FilterInit(can, index, master_id)` 实际配置扩展 ID 掩码过滤器 `id1 = master_id`、`id2 = 0xFF`，把目标地址为该主机 ID 的扩展帧（即类型 2、0x18、21 等电机应答）送入 FIFO0。这些类型的编号无法用一个掩码单独选出，所以通信类型、电机 ID 和逐帧变化的状态位都不参与掩码，由回调过滤。每条总线、每个主机 ID 配置一次即可。必须在总线启动前调用并检查返回的 `bsp::can::Status`；这会实际配置硬件过滤器，不是只校验。`index` 是 bxCAN filter bank 或 FDCAN 扩展过滤器 element 下标，不可互换。
+`CAN_FilterInit(can, index, master_id)` 实际配置扩展 ID 掩码过滤器 `id1 = master_id`、`id2 = 0xFF`，把目标地址为该主机 ID 的扩展帧（即类型 2、0x18、17、21 等电机应答）送入 FIFO0。这些类型的编号无法用一个掩码单独选出，所以通信类型、电机 ID 和逐帧变化的状态位都不参与掩码，由回调过滤。每条总线、每个主机 ID 配置一次即可。必须在总线启动前调用并检查返回的 `bsp::can::Status`；这会实际配置硬件过滤器，不是只校验。`index` 是 bxCAN filter bank 或 FDCAN 扩展过滤器 element 下标，不可互换。
 
 同一总线上若还有 MI（同为扩展帧协议）或 VESC，宿主须统筹过滤器资源，并保证各协议的 ID 不冲突。
 
@@ -133,4 +148,4 @@ RS00 依据灵足[经典 CAN 2.0 手册（261023）](https://raw.githubuserconte
 
 ## 连接检测
 
-和整个库的统一约定一致，连接检测只通过 `Watchdog`：收到本电机的类型 2、0x18 或 21 合法帧后喂狗，`isConnected()` 只读取 `Watchdog` 状态。在线不代表电机已使能或没有故障，需结合 `state()`、`faultBits()` 与 `faultCode()` 判断。
+收到本电机的类型 2、0x18、21 合法帧或成功匹配的类型 17 模式回读后喂狗。`isConnected()` 只读取 `Watchdog` 状态。模式回读不会更新运动反馈，判断使能和故障还需结合新鲜的 `state()`、`faultBits()` 与 `faultCode()`。
