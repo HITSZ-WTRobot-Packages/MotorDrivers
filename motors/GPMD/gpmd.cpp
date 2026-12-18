@@ -49,9 +49,7 @@ bool GPMD::isConnected() const
 }
 
 void GPMD::decode(const bsp::can::FrameView& frame) noexcept
-{    
-    watchdog_.feed();
-
+{
     const auto& header = frame.header;
     if (header.id != cfg_.id ||
         header.id_type != bsp::can::IdType::Standard ||
@@ -77,6 +75,7 @@ void GPMD::decode(const bsp::can::FrameView& frame) noexcept
     angle_deg_ = read_float(5);
     current_a_ = read_float(9);
     ++feedback_count_;
+    watchdog_.feed();
 }
 
 void GPMD::setCurrent(float current_a)
