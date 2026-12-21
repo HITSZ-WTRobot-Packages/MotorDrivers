@@ -15,9 +15,17 @@ RS00 依据灵足[经典 CAN 2.0 手册（261023）](https://raw.githubuserconte
 
 以上是协议编码满量程和参数表上限，不是持续工作额定值或机构安全限位。角度编码窗口各型号相同，为 ±12.57 rad。RS05 的速度编码量程大于速度参数上限，速度、位置指令按后者限幅。
 
+### 24 V 供电
+
+按上述 RS00 手册及 [RS03](https://raw.githubusercontent.com/RobStride/Product_Information/main/产品资料/CANFD/RS03-CANFD/RS03CANFD使用说明书260826.pdf)、[RS05](https://raw.githubusercontent.com/RobStride/Product_Information/main/产品资料/CANFD/RS05-CANFD/RS05CANFD使用说明书260826.pdf)、[RS06](https://raw.githubusercontent.com/RobStride/Product_Information/main/产品资料/CANFD/RS06-CANFD/RS06CANFD使用说明书260826.pdf) 手册第 1 章，四款额定电压均为 48 V。RS00、RS03 使用范围为 24–60 V，RS05、RS06 为 15–60 V。以电机端实际母线电压为准，尤其要检查加速或多电机同时加载时的压降。
+
+同型号、同固件改用 24 V 时保持上表量程。缩小速度编码量程会让同一 MIT 速度指令对应更大的编码偏移，也会低估反馈速度。供电降低会限制最高转速和高速可用力矩，低速力矩仍取决于能否建立所需相电流及散热条件。宿主应按实测负载限制目标速度、加速度和电流，避免长时间饱和，并检查电源与线束的电流余量。
+
 ## 模式与能力的对应关系
 
-`Config::mode` 必须与电机的 run_mode 一致，能力接口随模式变化；模式不符的指令不发送。非 MIT 模式上电后默认处于 MIT 模式（`run_mode` 类型 18 写入掉电丢失），宿主可在失能态调用 `writeMode()` 将 `Config::mode` 写入电机后再使能。
+驱动按 `Config::mode` 判断可用能力并选择指令。电机上电默认 MIT，写入的 `run_mode` 掉电丢失。普通反馈的 `state()` 只区分复位、标定和运行，无法确认 `run_mode`。
+
+切换模式时，宿主应在失能态调用 `writeMode()`，确认电机处理写帧后再[回读运行模式](#非阻塞读取单个参数)。只有 `modeReadResult(mode)` 返回 `ReadStatus::Success` 且 `mode == cfg.mode`，宿主才可继续使能流程。回读不会修改配置或自动拦截后续指令。
 
 - `Mode::MIT`（运控模式，run_mode 0）
   - `defaultControlMode() == InternalMIT`
@@ -37,13 +45,41 @@ RS00 依据灵足[经典 CAN 2.0 手册（261023）](https://raw.githubuserconte
 
 电机持久配置（CAN 速率、CAN_ID、主动上报、机械零位等）仍由灵足上位机完成；RAM 单个参数（通信类型 18，掉电丢失）可通过 `writeParam(index, value)`（提供 `float` / `uint8_t` / `uint16_t` / `uint32_t` 重载，避免隐式类型转换写错线格式）或 `writeMode()` 由宿主显式写入。选择控制器模式不会自动修改电机模式。两个通用控制器即使使用 `InternalMIT`，也只走外部 PID 后调用 `setCurrent()`，不发送 MIT 五元组。
 
+## 非阻塞读取单个参数
+
+**每次读取只发起一次，后续周期查询结果。** 运行模式 `run_mode`（`0x7005`）和其他参数共用同一个读取请求槽。
+
+| 调用时机 | 通用参数 | 运行模式 |
+| --- | --- | --- |
+| 发起一次 | `readParam(index, timeout_ms)` | `readMode(timeout_ms)` |
+| 请求受理后，每周期查询 | `readParamResult(index, value)` | `modeReadResult(mode)` |
+| 提前中止 | `cancelParamRead(index)` | `cancelModeRead()` |
+
+发起读取立即返回 `bsp::can::SendResult`。`Submitted`、`Queued`、`ReplacedOldest` 均表示请求已受理。`ReplacedOldest` 还表示队列挤掉了旧帧，若因此中止须取消本次读取。请求未完成或结果未取走时，再次发起读取会返回 `Busy`，原请求保留。
+
+查询返回 `RobStrideMotor::ReadStatus`。只有 `Success` 会写入输出变量。
+
+| 状态 | 含义及处理 |
+| --- | --- |
+| `Pending` | 等待匹配应答，下一周期继续查询。 |
+| `Success` | 读取成功，使用返回的参数值。 |
+| `Failed` | 电机返回读取错误，或驱动无法识别回读的运行模式。 |
+| `Timeout` | 未在时限内收到匹配应答。 |
+| `Idle` | 指定地址没有请求或结果。查错地址不会取消原请求。 |
+
+`Success`、`Failed`、`Timeout` 只交付一次，取走后回到 `Idle`。取消读取会丢弃指定地址的请求或结果，无法撤回已提交的帧。协议没有请求序号，同一电机的参数读写须串行，避免迟到应答与重试重叠。
+
+`timeout_ms` 传 `0` 不设超时，无应答时会一直等待，直到主动取消。非零时要求 HAL tick 正常推进，从提交发送前计时，包含排队时间。CAN 接收回调处理应答时若已达到时限，则判为超时，迟到帧不喂狗。按时收到的结果可以稍后取走。若始终没有应答，由查询调用判定超时。
+
+按具体型号和固件手册选择可读地址及输出类型。`uint8_t`、`uint16_t` 取低 1、2 字节，`uint32_t` 取完整 4 字节原始值，`float` 按 IEEE-754 单精度解码。驱动不推断参数类型，也不转换物理单位。
+
 ## 使能与在线检测
 
 与 DM 不同，灵足协议没有心跳要求：CAN 超时（参数 `canTimeout` 0x7028）默认为 0，即不启用；设为非零时，超时后电机进入 reset 模式。因此本驱动：
 
 - 不提供 `ping()`，取得或释放控制权时都不发送任何帧；
 - 使能（类型 3）、失能（类型 4）、清故障（类型 4，Byte0 = 1）均由宿主显式调用，返回 `bsp::can::SendResult`；受理不等于电机已经切换状态，实际状态以 `state()` 的反馈为准；
-- 类型 1、3、4、18 请求都应答一帧类型 2 反馈；`isConnected()` 由这些应答、主动上报帧以及类型 21 故障帧喂狗。不发控制指令时若也要保持在线，需用上位机开启主动上报（类型 24，周期由 EPScan_time 决定，默认 10 ms）；驱动不发送类型 24。
+- 类型 1、3、4、18 请求都应答一帧类型 2 反馈。需要空闲时持续更新运动反馈，可用上位机开启主动上报（类型 24，周期由 EPScan_time 决定，默认 10 ms），驱动不发送类型 24。
 
 使能后，速度、位置、电流模式会沿用电机 RAM 中上一次的参考值；宿主应在使能前确认参考值安全。
 
@@ -61,12 +97,13 @@ RS00 依据灵足[经典 CAN 2.0 手册（261023）](https://raw.githubuserconte
 | 0x18 主动上报应答 | 电机 → 主机 | 与类型 2 相同处理 |
 | 3 使能 | 主机 → 电机 | `enable()` |
 | 4 停止 / 清故障 | 主机 → 电机 | `disable()`、`clearFault()` |
+| 17 单个参数读取 | 主机 ↔ 电机 | `readParam()` / `readParamResult()`，运行模式可用 `readMode()` / `modeReadResult()` |
 | 18 单个参数写入 | 主机 → 电机 | `writeParam()`、`writeMode()`，以及速度/位置/电流模式的参考与限幅（iq_ref、spd_ref、loc_ref、limit_cur、limit_spd） |
 | 21 故障反馈 | 电机 → 主机 | `faultCode()`、`warningCode()` |
 
-手册另有 0 获取设备 ID、6 设机械零位、7 改 CAN_ID、17 参数读取、22 数据保存、23 改波特率、24 开关主动上报、25 改协议，驱动均不发送。这些属于电机配置，由灵足上位机完成。
+手册另有 0 获取设备 ID、6 设机械零位、7 改 CAN_ID、22 数据保存、23 改波特率、24 开关主动上报、25 改协议，驱动均不发送。这些属于电机配置，由灵足上位机完成。
 
-类型 1/2 数据区为大端，类型 18 为小端；类型 21 手册未写字节序，驱动按小端解析，**未经实板确认**。接收回调只消费扩展数据帧、8 字节负载、`motor_id` 与 `master_id` 都与配置一致，且通信类型为 2、0x18、21 的帧；帧格式（FD / Classic）不作要求。
+类型 1/2 数据区为大端，类型 17/18 为小端；类型 21 手册未写字节序，驱动按小端解析，**未经实板确认**。接收回调只消费扩展数据帧、8 字节负载、`motor_id` 与 `master_id` 都与配置一致，且通信类型为 2、0x18、17、21 的帧；帧格式（FD / Classic）不作要求。
 
 ### 帧格式与速率（`can_fd_brs`）
 
@@ -79,7 +116,7 @@ RS00 依据灵足[经典 CAN 2.0 手册（261023）](https://raw.githubuserconte
 
 ### 过滤器
 
-`CAN_FilterInit(can, index, master_id)` 实际配置扩展 ID 掩码过滤器 `id1 = master_id`、`id2 = 0xFF`，把目标地址为该主机 ID 的扩展帧（即类型 2、0x18、21 等电机应答）送入 FIFO0。这些类型的编号无法用一个掩码单独选出，所以通信类型、电机 ID 和逐帧变化的状态位都不参与掩码，由回调过滤。每条总线、每个主机 ID 配置一次即可。必须在总线启动前调用并检查返回的 `bsp::can::Status`；这会实际配置硬件过滤器，不是只校验。`index` 是 bxCAN filter bank 或 FDCAN 扩展过滤器 element 下标，不可互换。
+`CAN_FilterInit(can, index, master_id)` 实际配置扩展 ID 掩码过滤器 `id1 = master_id`、`id2 = 0xFF`，把目标地址为该主机 ID 的扩展帧（即类型 2、0x18、17、21 等电机应答）送入 FIFO0。这些类型的编号无法用一个掩码单独选出，所以通信类型、电机 ID 和逐帧变化的状态位都不参与掩码，由回调过滤。每条总线、每个主机 ID 配置一次即可。必须在总线启动前调用并检查返回的 `bsp::can::Status`；这会实际配置硬件过滤器，不是只校验。`index` 是 bxCAN filter bank 或 FDCAN 扩展过滤器 element 下标，不可互换。
 
 同一总线上若还有 MI（同为扩展帧协议）或 VESC，宿主须统筹过滤器资源，并保证各协议的 ID 不冲突。
 
@@ -133,4 +170,4 @@ RS00 依据灵足[经典 CAN 2.0 手册（261023）](https://raw.githubuserconte
 
 ## 连接检测
 
-和整个库的统一约定一致，连接检测只通过 `Watchdog`：收到本电机的类型 2、0x18 或 21 合法帧后喂狗，`isConnected()` 只读取 `Watchdog` 状态。在线不代表电机已使能或没有故障，需结合 `state()`、`faultBits()` 与 `faultCode()` 判断。
+收到本电机的类型 2、0x18、21 合法帧或成功匹配的类型 17 参数回读后喂狗。`isConnected()` 只读取 `Watchdog` 状态。参数回读不会更新运动反馈，判断使能和故障还需结合新鲜的 `state()`、`faultBits()` 与 `faultCode()`。
