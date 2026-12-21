@@ -11,7 +11,6 @@
 
 #include <atomic>
 #include <cstdint>
-#include <optional>
 
 namespace motors
 {
@@ -40,7 +39,7 @@ namespace motors
  * 使能、失能、清故障由宿主显式调用。
  *
  * 接收类型 2 反馈、类型 24 主动上报（0x18，格式同类型 2）、类型 21 故障反馈，
- * 以及 `readMode()` 请求的类型 17 参数应答。
+ * 以及 `readParam()` / `readMode()` 请求的类型 17 参数应答。
  *
  * 反馈通过 `bsp::can::Can` 的成员回调接收：构造时即向 `cfg.can` 注册 `on_can`，因此本对象
  * 必须在 `Can::start()` 之前构造，并存活到该总线不再使用（can_driver2 没有注销接口）。
@@ -69,11 +68,19 @@ public:
      */
     enum class Mode : uint8_t
     {
-        MIT   = 0, ///< 运控模式（run_mode 0）
-        PosPP = 1, ///< 插补位置模式 PP，仅供回读识别，驱动未实现 PP 控制
-        Vel   = 2, ///< 速度模式（run_mode 2）
-        Cur   = 3, ///< 电流模式（run_mode 3）
-        Pos   = 5, ///< 位置模式 CSP（run_mode 5）
+        MIT = 0, ///< 运控模式（run_mode 0）
+        Vel = 2, ///< 速度模式（run_mode 2）
+        Cur = 3, ///< 电流模式（run_mode 3）
+        Pos = 5, ///< 位置模式 CSP（run_mode 5）
+    };
+    /// 非阻塞参数回读状态
+    enum class ReadStatus : uint16_t
+    {
+        Idle,    ///< 当前未处于读参数状态
+        Pending, ///< 发送请求被受理后等待电机应答
+        Success, ///< 读取参数成功
+        Failed,  ///< 电机返回读取错误
+        Timeout, ///< 截止时尚无匹配的应答
     };
     /**
      * @brief 驱动器模式状态（反馈帧 ID bit22~23）
@@ -307,14 +314,42 @@ public:
      * @return 帧受理结果；受理不等于总线发送成功
      */
     [[nodiscard]] bsp::can::SendResult writeMode() const;
+
     /**
-     * @brief 同步读取电机实际 `run_mode`（index 0x7005，通信类型 17），不改变 `Config::mode`
-     *
-     * 发送受理后轮询等待最多 10 ms，须保证 HAL tick 推进、CAN 接收中断可运行。
-     * 不可在 ISR 内调用。同一电机的参数访问须串行，协议无法区分同一参数的迟到应答。
-     * @return 电机返回的模式（含 PP）；已有读取、发送未受理、超时、读取失败或未知模式时为空
+     * @brief Idle状态下，发起类型 17 参数读取，返回参数读取指令的发送结果。发送指令被受理时由 Idle 进入 Pending 状态，
+     * Pending状态下不再接受读参数指令。
+     * 根据CAN接收回调进入 Success / Failed
+     * 可通过调用 readParamResult() 取走Success / Failed / Timeout 等结果，取走后回到 Idle。
+     * 提前中止时可以调用 cancelParamRead()，放弃当前请求或结果，回到 Idle。
+     * @param index 待读取的参数地址。
+     * @param timeout_ms 从发送读参数指令到进入CAN接收回调的时限（毫秒）
+     *                   传 0 不设超时，无应答时保持 Pending，直至主动取消。
+     *                   非零时要求 HAL tick 正常推进，达到时限即超时
+     * @return 有未完成或未取走的请求时返回 Busy 且不发送，否则返回 CAN 发送结果。
      */
-    [[nodiscard]] std::optional<Mode> readMode();
+    [[nodiscard]] bsp::can::SendResult readParam(uint16_t index, uint32_t timeout_ms);
+    /**
+     * @brief 非阻塞取回指定参数。index和前面readParam()的index不匹配时返回 Idle
+     * @param index 在 readParam() 中指定的读取的参数的地址。
+     * @param[out] value 仅在 Success 时写入。按手册选择类型，uint32_t 可取完整原始位。
+     * @return Success、Failed 或 Timeout 只交付一次，随后回到 Idle。按时到达的结果保留到取走或取消。
+     */
+    [[nodiscard]] ReadStatus readParamResult(uint16_t index, uint32_t& value);
+    /// @overload
+    [[nodiscard]] ReadStatus readParamResult(uint16_t index, uint16_t& value);
+    /// @overload
+    [[nodiscard]] ReadStatus readParamResult(uint16_t index, uint8_t& value);
+    /// @overload
+    [[nodiscard]] ReadStatus readParamResult(uint16_t index, float& value);
+    /// 放弃指定参数的读取请求或结果。无法撤回已提交的帧
+    void cancelParamRead(uint16_t index);
+
+    /// 非阻塞读取电机运行模式，返回发送结果。发送请求被受理时由 Idle 进入 Pending 状态。
+    [[nodiscard]] bsp::can::SendResult readMode(uint32_t timeout_ms);
+    /// 取走电机运行模式结果，仅在 Success 时写入已识别的模式。
+    [[nodiscard]] ReadStatus modeReadResult(Mode& mode);
+    /// 仅取消电机运行模式的读取。
+    void cancelModeRead();
 
     /**
      * @brief 写入单个 float 参数（通信类型 18，RAM 生效，掉电丢失）
@@ -416,17 +451,28 @@ private:
     uint32_t fault_code_   = 0; ///< 类型 21 故障码，仅 CAN ISR 写
     uint32_t warning_code_ = 0; ///< 类型 21 告警码，仅 CAN ISR 写
 
-    // 单字节同时表示读取进度与结果。ISR 只发布已识别的 run_mode，保留值不会与其冲突。
-    static constexpr uint8_t kModeIdle    = 0xFF;
-    static constexpr uint8_t kModePending = 0xFE;
-    static constexpr uint8_t kModeFailed  = 0xFD;
-    std::atomic<uint8_t> mode_reply_{ kModeIdle };
+    // 记录当前正在读取什么参数，以及读取进行到了什么状态，做了原子化处理。
+    struct ReadState
+    {
+        uint16_t   index;
+        ReadStatus status;
+    };
+    static_assert(std::atomic<ReadState>::is_always_lock_free);
+    std::atomic<ReadState> read_state_{ ReadState{} };
+    uint32_t read_start_tick_ = 0;
+    uint32_t read_timeout_ms_ = 0;
+    uint32_t read_value_ = 0;
+
+    [[nodiscard]] bool readTimedOut() const
+    {
+        return read_timeout_ms_ != 0 && HAL_GetTick() - read_start_tick_ >= read_timeout_ms_;
+    }
 
     /**
      * @brief CAN 接收回调，由 `Can` 在 ISR 上下文广播调用
      *
      * 只消费本对象自己的合法应答：扩展数据帧、8 字节负载，电机 ID（bit15~8）与主机 ID
-     * （bit7~0）都与配置一致。类型 2、0x18、21 和成功匹配的模式回读喂狗。
+     * （bit7~0）都与配置一致。类型 2、0x18、21 和成功匹配的参数回读喂狗。
      */
     void on_can(const bsp::can::FrameView& frame) noexcept;
     /**

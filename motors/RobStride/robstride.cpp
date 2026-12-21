@@ -9,7 +9,7 @@
  *   `bsp::can::Can` 广播）
  * - 反馈数据到输出轴物理量的换算、圈数展开与软件归零
  * - MIT / 位置(CSP) / 速度 / 电流四种模式的指令打包
- * - 使能、失能、清故障与运行模式读写
+ * - 使能、失能、清故障与单个参数读写（含运行模式）
  *
  * 协议依据 RS00 / RS03 / RS05 / RS06 CANFD 使用说明书（260826）第 4 章。
  */
@@ -42,7 +42,7 @@ constexpr uint8_t kFaultFeedback = 21;   ///< 故障反馈：Byte0~3 故障码�
 constexpr uint8_t kActiveReport  = 0x18; ///< 主动上报应答：格式同类型 2
 
 // 驱动指令与模式用到的参数 index（手册“可读写单个参数列表”子集）
-constexpr uint16_t kRunMode  = 0x7005; ///< uint8，运行模式（0:MIT 1:PP 2:速度 3:电流 5:CSP）
+constexpr uint16_t kRunMode  = 0x7005; ///< uint8，运行模式（0:MIT 2:速度 3:电流 5:CSP）
 constexpr uint16_t kIqRef    = 0x7006; ///< float，电流模式 Iq 指令，A
 constexpr uint16_t kSpdRef   = 0x700A; ///< float，速度模式转速指令，rad/s
 constexpr uint16_t kLocRef   = 0x7016; ///< float，位置模式角度指令，rad
@@ -166,16 +166,28 @@ void RobStrideMotor::on_can(const bsp::can::FrameView& frame) noexcept
     case kParamRead:
     {
         // Byte0~1 为小端 index，Byte2~3 必须为 0。ID bit23~16 为读取结果。
-        if (read_u32_le(data) != kRunMode)
+        auto pending = read_state_.load(std::memory_order_acquire);
+        if (pending.status != ReadStatus::Pending || read_u32_le(data) != pending.index)
             break;
 
-        const auto mode = static_cast<Mode>(data[4]);
-        const bool known = mode == Mode::MIT || mode == Mode::PosPP || mode == Mode::Vel ||
-                           mode == Mode::Cur || mode == Mode::Pos;
-        const bool success = static_cast<uint8_t>(header.id >> 16) == 0 && known;
-        uint8_t pending = kModePending;
-        if (mode_reply_.compare_exchange_strong(pending, success ? data[4] : kModeFailed,
-                                                std::memory_order_relaxed) && success)
+        // 以接收回调为准。迟到帧不能交付参数值或刷新在线状态。
+        if (readTimedOut())
+        {
+            read_state_.compare_exchange_strong(pending, { pending.index, ReadStatus::Timeout },
+                                                std::memory_order_release);
+            break;
+        }
+        bool success = static_cast<uint8_t>(header.id >> 16) == 0;
+        if (success && pending.index == kRunMode)
+        {
+            const auto mode = static_cast<Mode>(data[4]);
+            success = mode == Mode::MIT || mode == Mode::Vel || mode == Mode::Cur ||
+                      mode == Mode::Pos;
+        }
+        if (success)
+            read_value_ = read_u32_le(data + 4);
+        const ReadState reply{ pending.index, success ? ReadStatus::Success : ReadStatus::Failed };
+        if (read_state_.compare_exchange_strong(pending, reply, std::memory_order_release) && success)
             watchdog_.feed();
         break;
     }
@@ -420,31 +432,93 @@ bsp::can::SendResult RobStrideMotor::writeMode() const
     return writeParam(kRunMode, static_cast<uint8_t>(cfg_.mode));
 }
 
-std::optional<RobStrideMotor::Mode> RobStrideMotor::readMode()
+bsp::can::SendResult RobStrideMotor::readParam(const uint16_t index, const uint32_t timeout_ms)
 {
-    // 先占用应答槽再发送，避免丢失在 send() 返回前到达的应答。
-    uint8_t idle = kModeIdle;
-    if (!mode_reply_.compare_exchange_strong(idle, kModePending, std::memory_order_relaxed))
-        return std::nullopt;
+    // 只有宿主能从 Idle 发起请求，接收回调只处理 Pending。
+    if (read_state_.load(std::memory_order_acquire).status != ReadStatus::Idle)
+        return bsp::can::SendResult::Busy;
 
-    constexpr uint8_t data[8] = { static_cast<uint8_t>(kRunMode), static_cast<uint8_t>(kRunMode >> 8) };
-    std::optional<Mode> result;
-    if (accepted(send(make_id(kParamRead, cfg_.master_id, cfg_.motor_id), data)))
+    const uint8_t data[8] = { static_cast<uint8_t>(index), static_cast<uint8_t>(index >> 8) };
+    read_timeout_ms_ = timeout_ms;
+    if (timeout_ms != 0)
+        read_start_tick_ = HAL_GetTick();
+    // 发送前发布完整的计时信息，避免漏掉 send() 返回前到达的应答。
+    read_state_.store({ index, ReadStatus::Pending }, std::memory_order_release);
+    const auto sent = send(make_id(kParamRead, cfg_.master_id, cfg_.motor_id), data);
+    if (!accepted(sent))
+        cancelParamRead(index);
+    return sent;
+}
+
+RobStrideMotor::ReadStatus RobStrideMotor::readParamResult(const uint16_t index, uint32_t& value)
+{
+    auto reply = read_state_.load(std::memory_order_acquire);
+    if (reply.index != index || reply.status == ReadStatus::Idle)
+        return ReadStatus::Idle;
+    if (reply.status == ReadStatus::Pending)
     {
-        constexpr uint32_t timeout_ms = 10;
-        const uint32_t start = HAL_GetTick();
-        while (HAL_GetTick() - start < timeout_ms)
-        {
-            const uint8_t reply = mode_reply_.load(std::memory_order_relaxed);
-            if (reply == kModePending)
-                continue;
-            if (reply != kModeFailed)
-                result = static_cast<Mode>(reply);
-            break;
-        }
+        if (!readTimedOut())
+            return ReadStatus::Pending;
+        // 检查时可能被接收中断抢占。只从 Pending 释放，若已有应答则取回其终态。
+        if (read_state_.compare_exchange_strong(reply, {}, std::memory_order_acq_rel))
+            return ReadStatus::Timeout;
     }
-    mode_reply_.store(kModeIdle, std::memory_order_relaxed);
-    return result;
+    if (reply.status == ReadStatus::Success)
+        value = read_value_;
+    read_state_.store({}, std::memory_order_relaxed);
+    return reply.status;
+}
+
+RobStrideMotor::ReadStatus RobStrideMotor::readParamResult(const uint16_t index, uint16_t& value)
+{
+    uint32_t raw;
+    const auto status = readParamResult(index, raw);
+    if (status == ReadStatus::Success)
+        value = static_cast<uint16_t>(raw);
+    return status;
+}
+
+RobStrideMotor::ReadStatus RobStrideMotor::readParamResult(const uint16_t index, uint8_t& value)
+{
+    uint32_t raw;
+    const auto status = readParamResult(index, raw);
+    if (status == ReadStatus::Success)
+        value = static_cast<uint8_t>(raw);
+    return status;
+}
+
+RobStrideMotor::ReadStatus RobStrideMotor::readParamResult(const uint16_t index, float& value)
+{
+    uint32_t raw;
+    const auto status = readParamResult(index, raw);
+    if (status == ReadStatus::Success)
+        value = std::bit_cast<float>(raw);
+    return status;
+}
+
+void RobStrideMotor::cancelParamRead(const uint16_t index)
+{
+    if (read_state_.load(std::memory_order_relaxed).index == index)
+        read_state_.store({}, std::memory_order_relaxed);
+}
+
+bsp::can::SendResult RobStrideMotor::readMode(const uint32_t timeout_ms)
+{
+    return readParam(kRunMode, timeout_ms);
+}
+
+RobStrideMotor::ReadStatus RobStrideMotor::modeReadResult(Mode& mode)
+{
+    uint8_t raw;
+    const auto status = readParamResult(kRunMode, raw);
+    if (status == ReadStatus::Success)
+        mode = static_cast<Mode>(raw);
+    return status;
+}
+
+void RobStrideMotor::cancelModeRead()
+{
+    cancelParamRead(kRunMode);
 }
 
 bsp::can::SendResult RobStrideMotor::writeParam(const uint16_t index, const float value) const
