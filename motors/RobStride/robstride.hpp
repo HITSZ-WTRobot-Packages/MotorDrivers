@@ -37,7 +37,7 @@ namespace motors
  * 其他电机配置（CAN 速率、CAN_ID、主动上报等）由灵足上位机完成；RAM 运行参数
  * （如 `run_mode`、`limit_cur`、`limit_spd` 等，通信类型 18，掉电丢失）可通过 `writeParam()` /
  * `writeMode()` 由宿主显式写入。
- * 使能、失能、清故障由宿主显式调用。
+ * 使能、失能、清故障及电机数据保存（`saveData()`）由宿主显式调用。
  *
  * 接收类型 2 反馈、类型 24 主动上报（0x18，格式同类型 2）、类型 21 故障反馈，
  * 以及 `readParam()` / `readMode()` 请求的类型 17 参数应答。
@@ -323,6 +323,14 @@ public:
      *         否则返回 CAN 受理结果。受理不保证设零生效或掉电保存。
      */
     [[nodiscard]] bsp::can::SendResult setMechanicalZero() const;
+    /**
+     * @brief 发送电机数据保存帧（通信类型 22 / 0x16），请求保存当前所有可存储变量。
+     * @pre 宿主须核对固件支持、待保存参数及新鲜的失能反馈。不要在周期控制中调用。
+     * 不设置机械零位，也不保存 MCU 的软件零偏。设零和写参数均不会自动调用此接口。
+     * @return 未收到过运动反馈、离线或最近反馈不是 Reset 时不发帧并返回 Busy；
+     *         否则返回 CAN 受理结果。类型 2 普通反馈不能证明已掉电保存。
+     */
+    [[nodiscard]] bsp::can::SendResult saveData() const;
 
     /**
      * @brief 将配置中的 `Config::mode` 写入电机 `run_mode`（index 0x7005，通信类型 18）
@@ -517,6 +525,8 @@ private:
      * @brief 发送一帧扩展数据帧（帧格式与 BRS 由 `Config::can_fd_brs` 决定）
      */
     [[nodiscard]] bsp::can::SendResult send(uint32_t id, const uint8_t (&data)[8]) const;
+    /// 仅在已有运动反馈、在线且最近状态为 Reset 时提交配置帧。
+    [[nodiscard]] bsp::can::SendResult send_when_reset(uint8_t type, const uint8_t (&data)[8]) const;
     /**
      * @brief 打包并发送单个参数写入帧（通信类型 18，Byte4~7 为小端原始 32 位数据）
      */

@@ -9,7 +9,7 @@
  *   `bsp::can::Can` 广播）
  * - 输出轴物理量换算、圈数展开、软件归零与电机机械设零
  * - MIT / 位置(CSP) / 速度 / 电流四种模式的指令打包
- * - 使能、失能、清故障与单个参数读写（含运行模式）
+ * - 使能、失能、清故障、单个参数读写（含运行模式）及电机数据保存
  *
  * 协议依据 RS00 / RS03 / RS05 / RS06 CANFD 使用说明书（260826）第 4 章。
  */
@@ -31,7 +31,7 @@ namespace motors
 namespace
 {
 // 通信类型（扩展帧 ID bit28~24）。手册另有 0 获取设备 ID、7 改 CAN_ID、
-// 22 数据保存、23 改波特率、24 开关主动上报、25 改协议，本驱动不发送；
+// 23 改波特率、24 开关主动上报、25 改协议，本驱动不发送；
 // 电机配置由灵足上位机负责。
 constexpr uint8_t kMitCmd        = 1;    ///< 运控指令：力矩在 ID bit23~8，数据区大端
 constexpr uint8_t kFeedback      = 2;    ///< 反馈：ID bit23~8 携带状态与电机 ID，数据区大端
@@ -41,6 +41,7 @@ constexpr uint8_t kSetZero       = 6;    ///< 设置电机机械零位；Byte0 =
 constexpr uint8_t kParamRead     = 17;   ///< 单个参数读取，数据区小端
 constexpr uint8_t kParamWrite    = 18;   ///< 单个参数写入（RAM 生效，掉电丢失），数据区小端
 constexpr uint8_t kFaultFeedback = 21;   ///< 故障反馈：Byte0~3 故障码，Byte4~7 告警码
+constexpr uint8_t kSaveData      = 22;   ///< 电机数据保存，固定载荷 01 02 03 04 05 06 07 08
 constexpr uint8_t kActiveReport  = 0x18; ///< 主动上报应答：格式同类型 2
 
 // 驱动指令与模式用到的参数 index（手册“可读写单个参数列表”子集）
@@ -440,13 +441,14 @@ bsp::can::SendResult RobStrideMotor::clearFault() const
 
 bsp::can::SendResult RobStrideMotor::setMechanicalZero() const
 {
-    ISRGuard guard;
-    // 初始状态也是 Reset，参数应答也会喂狗，不能只检查 state() 或 isConnected()。
-    if (feedback_count_ == 0 || !isConnected() || state() != State::Reset)
-        return bsp::can::SendResult::Busy;
-
     constexpr uint8_t data[8] = { 1 };
-    return send(make_id(kSetZero, cfg_.master_id, cfg_.motor_id), data);
+    return send_when_reset(kSetZero, data);
+}
+
+bsp::can::SendResult RobStrideMotor::saveData() const
+{
+    constexpr uint8_t data[8] = { 1, 2, 3, 4, 5, 6, 7, 8 };
+    return send_when_reset(kSaveData, data);
 }
 
 bsp::can::SendResult RobStrideMotor::writeMode() const
@@ -565,6 +567,16 @@ bsp::can::SendResult RobStrideMotor::writeParam(const uint16_t index, const uint
 bsp::can::SendResult RobStrideMotor::writeParam(const uint16_t index, const uint32_t value) const
 {
     return write_raw_param(index, value);
+}
+
+bsp::can::SendResult RobStrideMotor::send_when_reset(const uint8_t type, const uint8_t (&data)[8]) const
+{
+    ISRGuard guard;
+    // 初始状态也是 Reset，参数应答也会喂狗，不能只检查 state() 或 isConnected()。
+    if (feedback_count_ == 0 || !isConnected() || state() != State::Reset)
+        return bsp::can::SendResult::Busy;
+
+    return send(make_id(type, cfg_.master_id, cfg_.motor_id), data);
 }
 
 bsp::can::SendResult RobStrideMotor::send(const uint32_t id, const uint8_t (&data)[8]) const
