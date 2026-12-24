@@ -33,7 +33,8 @@ namespace motors
  * 协议角度 / 速度 / 力矩均为电机输出轴口径，电机内部减速已含在反馈中；`reduction_rate`
  * 只用于电机之外再接的减速机构。
  *
- * 电机持久配置（CAN 速率、CAN_ID、主动上报、机械零位等）由灵足上位机完成；RAM 运行参数
+ * `resetAngle()` 只改 MCU 软件零点，`setMechanicalZero()` 才向电机请求设置机械零位。
+ * 其他电机配置（CAN 速率、CAN_ID、主动上报等）由灵足上位机完成；RAM 运行参数
  * （如 `run_mode`、`limit_cur`、`limit_spd` 等，通信类型 18，掉电丢失）可通过 `writeParam()` /
  * `writeMode()` 由宿主显式写入。
  * 使能、失能、清故障由宿主显式调用。
@@ -147,9 +148,9 @@ public:
         Type           type;      ///< 电机型号
         Mode           mode;      ///< 运行模式，须与电机 run_mode 一致（可调用 writeMode() 写入）
 
-        float default_angle_zero = 0; ///< 默认零点，理解为零点时电机反馈的展开角度，单位 deg
+        float default_angle_zero = 0; ///< MCU 软件零点对应的电机展开角度（deg），不写入电机
 
-        bool  auto_zero      = false; ///< 上电收够一段稳定反馈后，是否自动把当前角度设为零点
+        bool  auto_zero      = false; ///< 收到第 50 帧运动反馈时调用 resetAngle()，仅软件设零
         bool  reverse        = false; ///< 是否反转输出方向
         float reduction_rate = 1.0f;  ///< 外接减速比（不含电机内置减速）；非有限、非正或
                                       ///< 倒数溢出时按 1.0 处理
@@ -186,9 +187,16 @@ public:
      */
     [[nodiscard]] float temperature() const { return feedback_.temperature; }
     /**
-     * @brief 把当前输出角度设置为零点（软件零位，不下发硬件设零）
+     * @brief 软件设零：把当前展开角度记为 MCU 零点，getAngle() 立即返回 0。
+     * 保留多圈计数；不发 CAN 帧，不改变电机机械零位。需要硬件设零时用 setMechanicalZero()。
      */
     void resetAngle() override;
+    /**
+     * @brief 硬件设零后的软件同步：丢弃旧回绕圈数和软件偏置，按最新电机反馈重算输出角度。
+     * @pre 宿主已确认机械设零生效，且收到了新坐标系下的运动反馈，电机仍处于静止失能状态。
+     * 不发 CAN 帧，不负责确认设零，也不把非零反馈强制改成 0。
+     */
+    void syncAfterMechanicalZero();
 
     [[nodiscard]] controllers::ControlMode defaultControlMode() const override
     {
@@ -306,6 +314,15 @@ public:
      * @return 帧受理结果；受理不等于总线发送成功
      */
     [[nodiscard]] bsp::can::SendResult clearFault() const;
+    /**
+     * @brief 硬件设零：发送类型 6 请求，将电机当前位置设为机械零位。
+     * @pre 宿主须先停止控制输出、固定机构，并由新鲜运动反馈确认电机已失能且静止。
+     * 只发一次设零帧，不改变 MCU 软件零点或回绕计数，不发送类型 22 保存帧。
+     * 应答是普通类型 2 反馈。宿主确认生效后调用 syncAfterMechanicalZero()，再重建位置参考。
+     * @return 未收到过运动反馈、离线或最近反馈不是 Reset 时不发帧并返回 Busy；
+     *         否则返回 CAN 受理结果。受理不保证设零生效或掉电保存。
+     */
+    [[nodiscard]] bsp::can::SendResult setMechanicalZero() const;
 
     /**
      * @brief 将配置中的 `Config::mode` 写入电机 `run_mode`（index 0x7005，通信类型 18）
